@@ -43,7 +43,11 @@ public interface PostReadModelRepository extends JpaRepository<PostReadModel, Lo
 					and p.syncStatus = :syncStatus
 					and p.visibility = :visibility
 					and (:featured is null or p.featured = :featured)
-					and (:category is null or p.category = :category)
+					and (
+						:category is null
+						or p.category = :category
+						or (:category = 'development' and p.category in ('project', 'blog'))
+					)
 					and (:tag is null or function('json_contains', p.tagsJson, function('json_quote', :tag)) = 1)
 					and (
 						:searchTerm is null
@@ -60,7 +64,11 @@ public interface PostReadModelRepository extends JpaRepository<PostReadModel, Lo
 					and p.syncStatus = :syncStatus
 					and p.visibility = :visibility
 					and (:featured is null or p.featured = :featured)
-					and (:category is null or p.category = :category)
+					and (
+						:category is null
+						or p.category = :category
+						or (:category = 'development' and p.category in ('project', 'blog'))
+					)
 					and (:tag is null or function('json_contains', p.tagsJson, function('json_quote', :tag)) = 1)
 					and (
 						:searchTerm is null

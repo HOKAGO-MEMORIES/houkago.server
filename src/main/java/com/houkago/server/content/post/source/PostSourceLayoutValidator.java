@@ -11,6 +11,7 @@ public class PostSourceLayoutValidator {
 
 	private static final String ENTRY_FILE_NAME = "index.md";
 	private static final String ALGORITHM_CATEGORY = "algorithm";
+	private static final String DEVELOPMENT_CATEGORY = "development";
 	private static final String ALGORITHM_LAYOUT = "algorithm/{platform}/{problemId}/index.md";
 	private static final String FLAT_LAYOUT = "{category}/{slug}/index.md";
 
@@ -19,7 +20,7 @@ public class PostSourceLayoutValidator {
 		Objects.requireNonNull(metadata, "metadata is required");
 
 		String[] segments = sourcePath.split("/", -1);
-		if (segments.length == 0 || !sameValue(segments[0], metadata.category())) {
+		if (segments.length == 0 || !sourceCategoryMatches(segments[0], metadata.category())) {
 			throw invalid(
 					sourcePath,
 					"category_path_match",
@@ -107,6 +108,14 @@ public class PostSourceLayoutValidator {
 
 	private static boolean sameValue(String left, String right) {
 		return left != null && right != null && left.equalsIgnoreCase(right);
+	}
+
+	private static boolean sourceCategoryMatches(String sourceCategory, String metadataCategory) {
+		if (sameValue(sourceCategory, metadataCategory)) {
+			return true;
+		}
+		return DEVELOPMENT_CATEGORY.equals(metadataCategory)
+				&& (sameValue(sourceCategory, "project") || sameValue(sourceCategory, "blog"));
 	}
 
 	private static InvalidPostSourceLayoutException invalid(

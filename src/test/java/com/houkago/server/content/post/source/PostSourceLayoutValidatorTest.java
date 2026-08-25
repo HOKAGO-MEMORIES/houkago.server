@@ -19,14 +19,21 @@ class PostSourceLayoutValidatorTest {
 	@Test
 	void acceptsCanonicalFlatCategoryLayouts() {
 		assertThatCode(() -> validator.validate(
-				"project/002-read-model/index.md",
-				metadata("project", "002-read-model", null, null))).doesNotThrowAnyException();
+				"development/002-read-model/index.md",
+				metadata("development", "002-read-model", null, null))).doesNotThrowAnyException();
 		assertThatCode(() -> validator.validate(
 				"cs/001-osiv/index.md",
 				metadata("cs", "001-osiv", null, null))).doesNotThrowAnyException();
+	}
+
+	@Test
+	void acceptsLegacyEditorialDirectoriesDuringCategoryMigration() {
 		assertThatCode(() -> validator.validate(
 				"blog/hello-world/index.md",
 				metadata("blog", "hello-world", null, null))).doesNotThrowAnyException();
+		assertThatCode(() -> validator.validate(
+				"project/002-read-model/index.md",
+				metadata("project", "002-read-model", null, null))).doesNotThrowAnyException();
 	}
 
 	@Test
@@ -43,19 +50,19 @@ class PostSourceLayoutValidatorTest {
 	void rejectsCategoryAndTopLevelDirectoryMismatch() {
 		assertThatThrownBy(() -> validator.validate(
 				"algorithm/boj/2461/index.md",
-				metadata("project", "boj-2461", null, null)))
+				metadata("development", "boj-2461", null, null)))
 				.isInstanceOf(InvalidPostSourceLayoutException.class)
 				.hasMessageContaining("sourcePath=algorithm/boj/2461/index.md")
 				.hasMessageContaining("invariant=category_path_match")
 				.hasMessageContaining("actual=algorithm")
-				.hasMessageContaining("category 'project'");
+				.hasMessageContaining("category 'development'");
 	}
 
 	@Test
 	void rejectsFlatSlugAndDirectoryMismatch() {
 		assertThatThrownBy(() -> validator.validate(
-				"project/folder-name/index.md",
-				metadata("project", "different-slug", null, null)))
+				"development/folder-name/index.md",
+				metadata("development", "different-slug", null, null)))
 				.isInstanceOf(InvalidPostSourceLayoutException.class)
 				.hasMessageContaining("invariant=flat_slug_directory_match")
 				.hasMessageContaining("actual=folder-name")

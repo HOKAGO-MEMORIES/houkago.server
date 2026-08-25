@@ -16,7 +16,7 @@ import com.houkago.server.content.post.policy.PostVisibility;
 @Component
 public class PostMetadataMapper {
 
-	private static final Set<String> ALLOWED_CATEGORIES = Set.of("algorithm", "project", "cs", "blog");
+	private static final Set<String> ALLOWED_CATEGORIES = Set.of("algorithm", "development", "cs", "project", "blog");
 	private static final Set<String> ALLOWED_STATUSES = Set.of("draft", "published", "archived");
 	private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ISO_LOCAL_DATE;
 
@@ -67,7 +67,10 @@ public class PostMetadataMapper {
 		if (!ALLOWED_CATEGORIES.contains(category)) {
 			throw new InvalidPostMetadataException("category has unsupported value: " + value);
 		}
-		return category;
+		return switch (category) {
+			case "project", "blog" -> "development";
+			default -> category;
+		};
 	}
 
 	private static String requireAllowedStatus(String value) {

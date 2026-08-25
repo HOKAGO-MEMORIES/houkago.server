@@ -29,7 +29,7 @@ class PostMetadataMapperTest {
 		assertThat(result.slug()).isEqualTo("a-post");
 		assertThat(result.date()).isEqualTo(LocalDate.of(2026, 7, 2));
 		assertThat(result.description()).isEqualTo("A useful post.");
-		assertThat(result.category()).isEqualTo("blog");
+		assertThat(result.category()).isEqualTo("development");
 		assertThat(result.sourceStatus()).isEqualTo(PostSourceStatus.PUBLISHED);
 		assertThat(result.syncStatus()).isEqualTo(PostSyncStatus.ACTIVE);
 		assertThat(result.visibility()).isEqualTo(PostVisibility.PUBLIC);
@@ -56,6 +56,14 @@ class PostMetadataMapperTest {
 		assertThatThrownBy(() -> mapper.map(validInputBuilder().category("memo").build()))
 				.isInstanceOf(InvalidPostMetadataException.class)
 				.hasMessageContaining("category");
+	}
+
+	@Test
+	void normalizesLegacyEditorialCategoriesToDevelopment() {
+		assertThat(mapper.map(validInputBuilder().category("project").build()).category())
+				.isEqualTo("development");
+		assertThat(mapper.map(validInputBuilder().category("blog").build()).category())
+				.isEqualTo("development");
 	}
 
 	@Test

@@ -237,6 +237,25 @@ class PostReadApiIntegrationTest {
 	}
 
 	@Test
+	void developmentCategoryIncludesLegacyEditorialRowsDuringMigration() throws Exception {
+		repository.save(category(publicPost("development-post", LocalDate.of(2026, 7, 7), "development body"),
+				"development"));
+		repository.save(category(publicPost("project-post", LocalDate.of(2026, 7, 6), "project body"), "project"));
+		repository.save(category(publicPost("blog-post", LocalDate.of(2026, 7, 5), "blog body"), "blog"));
+		repository.save(category(publicPost("algorithm-post", LocalDate.of(2026, 7, 8), "algorithm body"),
+				"algorithm"));
+
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"/api/posts?category=development&page=0&size=10", String.class);
+
+		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+		JsonNode root = objectMapper.readTree(response.getBody());
+		assertThat(textValues(root.path("content"), "slug"))
+				.containsExactly("development-post", "project-post", "blog-post");
+		assertThat(root.path("totalElements").asInt()).isEqualTo(3);
+	}
+
+	@Test
 	void categoryFilterPreservesOrderingAndFilteredPaginationMetadata() throws Exception {
 		PostReadModel firstSameDate = repository.save(category(publicPost("algorithm-first",
 				LocalDate.of(2026, 7, 5), "first body"), "algorithm"));

@@ -69,11 +69,11 @@ class PostFullResyncServiceIntegrationTest {
 		Files.delete(keeper);
 		writePost("blog/a-valid/index.md", "a-valid", "First valid body.\n");
 		writePost("blog/b-valid/index.md", "b-valid", "Second valid body.\n");
-		writePost("project/z-invalid/index.md", "z-invalid", "Invalid category path body.\n");
+		writePost("cs/z-invalid/index.md", "z-invalid", "Invalid category path body.\n");
 
 		assertThatThrownBy(() -> resyncService.resync(postsRoot, "commit-invalid", SECOND_SYNCED_AT))
 				.isInstanceOf(InvalidPostSourceLayoutException.class)
-				.hasMessageContaining("sourcePath=project/z-invalid/index.md")
+				.hasMessageContaining("sourcePath=cs/z-invalid/index.md")
 				.hasMessageContaining("invariant=category_path_match");
 
 		assertThat(repository.findBySlug("a-valid")).isEmpty();
