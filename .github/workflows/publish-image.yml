@@ -23,8 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: backend-image-${{ github.event.workflow_run.head_sha || inputs.ci_run_id }}
-  cancel-in-progress: false
+  group: backend-production-release
+  queue: max
 
 jobs:
   evaluate:
@@ -364,7 +364,7 @@ jobs:
           http_status=""
           for attempt in 1 2 3; do
             set +e
-            http_status="$(curl \
+            http_status="$(printf 'Authorization: Bearer %s\n' "$DEPLOY_SECRET" | curl \
               --silent \
               --show-error \
               --output "$response_file" \
@@ -372,14 +372,14 @@ jobs:
               --connect-timeout 5 \
               --max-time 20 \
               --request POST \
-              --header "Authorization: Bearer $DEPLOY_SECRET" \
+              --header @- \
               --header 'Content-Type: application/json' \
               --data-binary "@$payload_file" \
               "$DEPLOY_URL")"
             curl_status=$?
             set -e
 
-            if [ "$curl_status" -eq 0 ] && [ "$http_status" = "202" ]; then
+            if [[ "$curl_status" -eq 0 && ( "$http_status" == 202 || ( "$attempt" -gt 1 && "$http_status" == 200 ) ) ]]; then
               break
             fi
             if [ "$curl_status" -eq 0 ] \
@@ -403,7 +403,7 @@ jobs:
             echo "request_started_at=$request_started_at"
             echo "response_completed_at=$response_completed_at"
           } >> "$GITHUB_OUTPUT"
-          printf 'Production deployment request accepted for delivery %s.\n' "$delivery_id"
+          printf 'Production deployment delivery %s acknowledged (HTTP %s).\n' "$delivery_id" "$http_status"
 
       - name: Write artifact summary
         env:
@@ -424,7 +424,7 @@ jobs:
             printf -- "- Existing immutable tag: \`%s\`\n" "$EXISTING_TAG"
             printf "\n## Production deployment request\n\n"
             printf -- "- Delivery ID: \`%s\`\n" "$DEPLOY_DELIVERY_ID"
-            printf -- "- HTTP result: \`%s Accepted\`\n" "$DEPLOY_HTTP_STATUS"
+            printf -- "- HTTP result: \`%s\` (202 queued, 200 duplicate retry)\n" "$DEPLOY_HTTP_STATUS"
             printf -- "- Response completed at: \`%s\`\n" "$DEPLOY_RESPONSE_COMPLETED_AT"
-            printf -- "- Scope: queue acceptance only; OCI Deploy Worker is the Production truth source.\n"
+            printf -- "- The OCI Deploy Worker determines final success. Check duplicate deliveries for earlier failures.\n"
           } >> "$GITHUB_STEP_SUMMARY"

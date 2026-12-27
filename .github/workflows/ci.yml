@@ -14,7 +14,8 @@ permissions:
 
 concurrency:
   group: backend-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Each push owns its before..sha classification. Keep pending runs as well.
+  queue: max
 
 jobs:
   verify:
@@ -34,8 +35,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test Backend change classifier
-        run: python3 -m unittest ops/ci/test_classify_backend_changes.py -v
+      - name: Test Backend change classifier and release workflows
+        run: python3 -m unittest discover -s ops/ci -v
+
+      - name: Verify systemd worker units
+        run: bash ops/ci/test-worker-units.sh
 
       - name: Test operations reconcile worker
         run: python3 ops/ops-reconcile/test_houkago_ops_reconcile_worker.py
@@ -222,6 +226,9 @@ jobs:
               if len(matches) != 1 or not matches[0].get("read_only", False):
                   raise SystemExit(f"ops {state} must be a nested read-only app mount")
           '
+
+      - name: Test isolated MySQL healthcheck and Nginx request limits
+        run: bash ops/ci/test-runtime-config.sh
 
       - name: Build production Docker image
         run: docker build --tag houkago-server:ci .
