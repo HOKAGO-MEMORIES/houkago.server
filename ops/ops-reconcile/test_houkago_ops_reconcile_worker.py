@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import datetime as dt
 import fcntl
 import importlib.machinery
@@ -7,16 +9,19 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("houkago-ops-reconcile-worker")
 LOADER = importlib.machinery.SourceFileLoader("houkago_ops_reconcile_worker", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[LOADER.name] = MODULE
 LOADER.exec_module(MODULE)
 
 
@@ -89,6 +94,7 @@ class OpsReconcileWorkerTest(unittest.TestCase):
         self.locks = self.root / "locks"
         for path in (self.source, self.spool, self.state, self.backups, self.locks):
             path.mkdir(parents=True)
+        self.state.chmod(0o700)
         for name in (".tmp", "incoming", "processing", "succeeded", "failed"):
             (self.spool / name).mkdir()
         (self.locks / "backend-maintenance.lock").touch()
@@ -139,8 +145,9 @@ class OpsReconcileWorkerTest(unittest.TestCase):
         git(self.server, "checkout", "-B", "main", self.old_revision)
 
         self.worker = FixtureWorker(self.config)
+        self.worker.ensure_directories()
         self.install_revision(self.old_revision)
-        with tempfile.TemporaryDirectory(dir=self.spool / ".tmp") as directory:
+        with tempfile.TemporaryDirectory(dir=self.worker.temporary) as directory:
             staged = self.worker.stage_revision(self.old_revision, Path(directory))
             MODULE.atomic_json(
                 self.worker.current_state_path,
@@ -177,7 +184,7 @@ class OpsReconcileWorkerTest(unittest.TestCase):
             path.write_text(content, encoding="utf-8")
 
     def install_revision(self, revision: str):
-        with tempfile.TemporaryDirectory(dir=self.spool / ".tmp") as directory:
+        with tempfile.TemporaryDirectory(dir=self.worker.temporary) as directory:
             staged = self.worker.stage_revision(revision, Path(directory))
             for item in self.config.managed_files():
                 if item.source in staged:
@@ -388,7 +395,7 @@ class OpsReconcileWorkerTest(unittest.TestCase):
 
     def test_live_nginx_validation_only_runs_for_nginx_changes(self):
         worker = ValidationScopeWorker(self.config)
-        with tempfile.TemporaryDirectory(dir=self.spool / ".tmp") as directory:
+        with tempfile.TemporaryDirectory(dir=self.worker.temporary) as directory:
             staged = worker.stage_revision(self.old_revision, Path(directory))
             workers = tuple(item for item in self.config.managed_files() if item.kind == "worker")
             nginx = tuple(item for item in self.config.managed_files() if item.kind == "nginx")
@@ -398,6 +405,59 @@ class OpsReconcileWorkerTest(unittest.TestCase):
 
             worker.validate_live(staged, nginx)
             self.assertIn(["nginx", "-t"], worker.commands)
+
+    def test_private_staging_works_without_shared_spool_tmp(self):
+        self.assertEqual(self.state / "work", self.worker.temporary)
+        self.assertEqual(0o700, self.worker.temporary.stat().st_mode & 0o777)
+        (self.spool / ".tmp").rmdir()
+        self.write_job(self.worker.incoming)
+        self.assertEqual(0, self.worker.run())
+        self.assertEqual(self.new_revision, self.current_revision())
+        self.assertEqual([], list(self.worker.temporary.iterdir()))
+
+    def test_unsafe_worker_directory_blocks_reconcile_and_adopt(self):
+        _, queued = self.write_job(self.worker.incoming)
+        self.worker.temporary.chmod(0o770)
+        with self.assertRaisesRegex(MODULE.ReconcileError, "unsafe_worker_directory"):
+            self.worker.run()
+        self.worker.temporary.rmdir()
+        self.worker.temporary.symlink_to(self.spool / ".tmp", target_is_directory=True)
+        with self.assertRaisesRegex(MODULE.ReconcileError, "unsafe_worker_directory"):
+            self.worker.adopt(self.old_revision)
+        self.assertTrue(queued.exists())
+        self.assertEqual(self.old_revision, self.current_revision())
+
+    def test_pending_app_transition_blocks_ops_before_mutating(self):
+        _, queued = self.write_job(self.worker.incoming)
+        (self.locks / "deployment-pending").touch()
+        with self.assertRaisesRegex(MODULE.ReconcileError, "application_recovery_required"):
+            self.worker.run()
+        self.assertTrue(queued.exists())
+        self.assertEqual(self.old_revision, self.current_revision())
+        self.assertEqual([], self.worker.runtime_actions)
+
+    def test_classifier_uses_privilege_drop_and_private_stdin(self):
+        with tempfile.TemporaryDirectory(dir=self.worker.temporary) as directory:
+            source = self.worker.materialize_target_classifier(self.new_revision, Path(directory))
+            account = mock.Mock(pw_uid=1001, pw_gid=1001)
+            with mock.patch.object(MODULE.os, "geteuid", return_value=0), \
+                    mock.patch.object(MODULE.pwd, "getpwnam", return_value=account), \
+                    mock.patch.object(self.worker, "run_command") as run:
+                run.return_value.stdout = b"{}"
+                with self.assertRaisesRegex(MODULE.ReconcileError, "invalid_output"):
+                    self.worker.classify_range(source, self.old_revision, self.new_revision)
+                args = run.call_args.args[0]
+                self.assertEqual("setpriv", args[0])
+                for option in ("--reuid=1001", "--regid=1001", "--clear-groups",
+                               "--no-new-privs", "--bounding-set=-all", "-I"):
+                    self.assertIn(option, args)
+                self.assertNotIn(str(source), args)
+                self.assertEqual(source, Path(run.call_args.kwargs["stdin"].name))
+                self.assertEqual({"PATH": "/usr/bin:/bin"}, run.call_args.kwargs["environment"])
+                account.pw_uid = 0
+                with self.assertRaisesRegex(MODULE.ReconcileError, "unsafe_classifier_user"):
+                    self.worker.classify_range(source, self.old_revision, self.new_revision)
+                run.assert_called_once()
 
     def test_install_failure_restores_live_files_and_previous_state(self):
         delivery_id, _ = self.write_job(self.worker.incoming)

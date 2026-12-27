@@ -15,7 +15,6 @@ readonly INCOMING_DIRECTORY="${SPOOL_ROOT}/incoming"
 readonly PROCESSING_DIRECTORY="${SPOOL_ROOT}/processing"
 readonly SUCCEEDED_DIRECTORY="${SPOOL_ROOT}/succeeded"
 readonly FAILED_DIRECTORY="${SPOOL_ROOT}/failed"
-readonly TEMPORARY_DIRECTORY="${SPOOL_ROOT}/.tmp"
 readonly DOMAIN_LOCK_FILE="${SPOOL_ROOT}/worker.lock"
 readonly MAINTENANCE_LOCK_FILE="${HOUKAGO_MAINTENANCE_LOCK_FILE:-/opt/houkago/locks/backend-maintenance.lock}"
 readonly MAINTENANCE_LOCK_TIMEOUT_SECONDS="${HOUKAGO_MAINTENANCE_LOCK_TIMEOUT_SECONDS:-60}"
@@ -24,6 +23,9 @@ readonly SERVER_GIT_USER="${HOUKAGO_SERVER_GIT_USER:-ubuntu}"
 readonly SERVER_ENV="${HOUKAGO_SERVER_ENV:-/opt/houkago/env/server.env}"
 readonly RELEASE_ENV="${HOUKAGO_RELEASE_ENV:-/opt/houkago/env/backend-release.env}"
 readonly STATE_ROOT="${HOUKAGO_DEPLOY_STATE_ROOT:-/opt/houkago/deploy-state}"
+readonly TEMPORARY_DIRECTORY="${STATE_ROOT}/work"
+readonly TRANSITION="${STATE_ROOT}/transition"
+readonly PENDING_MARKER="${MAINTENANCE_LOCK_FILE%/*}/deployment-pending"
 readonly PREVIOUS_RELEASE_ENV="${HOUKAGO_PREVIOUS_RELEASE_ENV:-${STATE_ROOT}/previous-release.env}"
 readonly OPS_STATE_FILE="${HOUKAGO_OPS_STATE_FILE:-/opt/houkago/ops-state/current.json}"
 readonly COMPOSE_FILE="${HOUKAGO_COMPOSE_FILE:-/opt/houkago/runtime/compose.prod.yml}"
@@ -33,7 +35,6 @@ readonly MYSQL_CONTAINER="${HOUKAGO_MYSQL_CONTAINER:-server-mysql-1}"
 readonly IMAGE_REPOSITORY="${HOUKAGO_IMAGE_REPOSITORY:-ghcr.io/hokago-memories/houkago.server}"
 readonly IMAGE_SOURCE="${HOUKAGO_IMAGE_SOURCE:-https://github.com/HOKAGO-MEMORIES/houkago.server}"
 readonly PUBLIC_API_BASE_URL="${HOUKAGO_PUBLIC_API_BASE_URL:-https://api.houkago.moe}"
-readonly PUBLIC_DETAIL_SLUG="${HOUKAGO_PUBLIC_DETAIL_SLUG:-boj-2342}"
 readonly STARTUP_ATTEMPTS="${HOUKAGO_DEPLOY_STARTUP_ATTEMPTS:-36}"
 readonly STARTUP_INTERVAL_SECONDS="${HOUKAGO_DEPLOY_STARTUP_INTERVAL_SECONDS:-5}"
 
@@ -47,6 +48,28 @@ log() {
 	printf 'event=houkago_backend_deploy_worker %s\n' "$*"
 }
 
+ensure_private_workspace() {
+	# spool/.tmp is reserved for the application publishing jobs. Even a
+	# root-owned file there would still have an application-writable parent.
+	python3 -I - "$STATE_ROOT" "$SPOOL_ROOT" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+state, spool = map(Path, sys.argv[1:])
+if os.path.commonpath([state.resolve(), spool.resolve()]) in {str(state.resolve()), str(spool.resolve())}:
+    raise SystemExit("Worker state and application spool must be separate")
+for path in (state, state / "work"):
+    if path != state:
+        path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise SystemExit("Worker directories must be private and owned by the worker")
+PY
+}
+
 remember_temporary_path() {
 	temporary_paths+=("$1")
 }
@@ -58,7 +81,10 @@ forget_temporary_path() {
 			[[ "$path" == "$forgotten" ]] || remaining+=("$path")
 		done
 	fi
-	temporary_paths=("${remaining[@]}")
+	temporary_paths=()
+	if (( ${#remaining[@]} > 0 )); then
+		temporary_paths=("${remaining[@]}")
+	fi
 }
 
 move_without_overwrite() {
@@ -94,14 +120,14 @@ cleanup() {
 			rm -f -- "$path" 2>/dev/null || true
 		done
 	fi
-	if [[ -n "$current_processing_path" && -e "$current_processing_path" ]]; then
+	if [[ -n "$current_processing_path" && -e "$current_processing_path" && ! -e "$TRANSITION" ]]; then
 		mark_failed "$current_processing_path" "worker_interrupted" 2>/dev/null || true
 	fi
 }
 
 validate_job() {
 	local job_path="$1"
-	python3 - "$job_path" "$IMAGE_REPOSITORY" <<'PY'
+	python3 -I - "$job_path" "$IMAGE_REPOSITORY" <<'PY'
 import datetime
 import json
 import pathlib
@@ -168,7 +194,7 @@ wait_until_not_before() {
 	local received_at="$1"
 	local not_before="$2"
 	local wait_seconds
-	wait_seconds="$(python3 - "$not_before" <<'PY'
+	wait_seconds="$(python3 -I - "$not_before" <<'PY'
 import datetime
 import math
 import sys
@@ -186,7 +212,7 @@ PY
 
 validate_release_env() {
 	local release_path="$1"
-	python3 - "$release_path" "$IMAGE_REPOSITORY" <<'PY'
+	python3 -I - "$release_path" "$IMAGE_REPOSITORY" <<'PY'
 import pathlib
 import re
 import sys
@@ -270,7 +296,7 @@ verify_compose_resolution() {
 	local expected_image="$2"
 	local config_json
 	config_json="$(run_compose_with_release "$release_path" --profile sync --profile asset-sync config --format json)" || return 1
-	printf '%s' "$config_json" | python3 -c '
+	printf '%s' "$config_json" | python3 -I -c '
 import json
 import sys
 
@@ -295,7 +321,7 @@ run_server_git() {
 }
 
 load_ops_revision() {
-	python3 - "$OPS_STATE_FILE" <<'PY'
+	python3 -I - "$OPS_STATE_FILE" <<'PY'
 import json
 import pathlib
 import re
@@ -351,30 +377,27 @@ verify_cross_release_compatibility() {
 	if ! run_server_git show "${target_revision}:ops/ci/classify_backend_changes.py" > "$classifier_path"; then
 		return 1
 	fi
-	chmod 0700 "$classifier_path" || return 1
-	python3 - "$classifier_path" <<'PY' || return 1
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-compile(path.read_text(encoding="utf-8"), str(path), "exec")
-PY
-
 	classification_path="$(mktemp "${TEMPORARY_DIRECTORY}/compatibility-result.XXXXXX")" || return 1
 	remember_temporary_path "$classification_path"
-	if ! env -i \
-			PATH=/usr/bin:/bin \
-			GIT_CONFIG_COUNT=1 \
-			GIT_CONFIG_KEY_0=safe.directory \
-			GIT_CONFIG_VALUE_0="$SERVER_ROOT" \
-			python3 "$classifier_path" classify-range \
+	# The interpreter only receives the already-open source on stdin. It
+	# cannot traverse the private staging directory or inherit Docker groups.
+	local classifier_uid classifier_gid
+	local -a classifier_command=(env -i PATH=/usr/bin:/bin)
+	if [[ "$EUID" -eq 0 ]]; then
+		classifier_uid="$(id -u "$SERVER_GIT_USER")" || return 1
+		classifier_gid="$(id -g "$SERVER_GIT_USER")" || return 1
+		[[ "$classifier_uid" != 0 && "$classifier_gid" != 0 ]] || return 1
+		classifier_command+=(setpriv --reuid="$classifier_uid" --regid="$classifier_gid"
+			--clear-groups --no-new-privs --bounding-set=-all)
+	fi
+	if ! "${classifier_command[@]}" python3 -I -B - classify-range \
 				--repository "$SERVER_ROOT" \
 				--base "$opposite_revision" \
-				--head "$target_revision" > "$classification_path"; then
+				--head "$target_revision" 8>&- 9>&- < "$classifier_path" > "$classification_path"; then
 		return 1
 	fi
 
-	gate_output="$(python3 - "$classification_path" "$opposite_revision" "$target_revision" <<'PY'
+	gate_output="$(python3 -I - "$classification_path" "$opposite_revision" "$target_revision" <<'PY'
 import json
 import pathlib
 import sys
@@ -473,7 +496,7 @@ verify_artifact() {
 	local inspect_json
 	docker pull "$image" || return 1
 	inspect_json="$(docker image inspect "$image")" || return 1
-	printf '%s' "$inspect_json" | python3 -c '
+	printf '%s' "$inspect_json" | python3 -I -c '
 import json
 import sys
 
@@ -495,6 +518,56 @@ if image not in (data.get("RepoDigests") or []):
 
 container_id() {
 	docker inspect --format '{{.Id}}' "$1"
+}
+
+runtime_image_matches() {
+	local expected_id running_id
+	expected_id="$(docker image inspect --format '{{.Id}}' "$1")" || return 1
+	running_id="$(docker inspect --format '{{.Image}}' "$APP_CONTAINER")" || return 1
+	[[ -n "$expected_id" && "$running_id" == "$expected_id" ]]
+}
+
+running_image_matches() {
+	runtime_image_matches "$1" \
+		&& [[ "$(docker inspect --format '{{.State.Running}}' "$APP_CONTAINER")" == true ]]
+}
+
+verify_public_api() {
+	local response slug status
+	response="$(curl -fsS --max-time 15 -w '\n%{http_code}' \
+		"${PUBLIC_API_BASE_URL}/api/posts?page=0&size=1")" || return 1
+	[[ "${response##*$'\n'}" == "200" ]] || return 1
+	slug="$(printf '%s' "${response%$'\n'*}" | python3 -I -c '
+import json
+import sys
+import unicodedata
+from urllib.parse import quote
+
+try:
+    page = json.load(sys.stdin)
+    items, count = page["content"], page["totalElements"]
+    if (not isinstance(items, list) or type(count) is not int
+            or count < 0 or len(items) != min(count, 1)):
+        raise ValueError
+    if items:
+        slug = items[0]["slug"]
+        if (not isinstance(slug, str) or not 0 < len(slug) <= 200 or slug in (".", "..")
+                or any(c not in "._-" and unicodedata.category(c)[0] not in "LNM" for c in slug)):
+            raise ValueError
+        print(quote(slug, safe=""))
+except (ValueError, TypeError, KeyError):
+    raise SystemExit(1)
+')" || return 1
+	status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
+		"${PUBLIC_API_BASE_URL}/api/posts?featured=true&page=0&size=1")" || return 1
+	[[ "$status" == "200" ]] || return 1
+	if [[ -z "$slug" ]]; then
+		log "phase=detail_smoke status=SKIPPED reason=no_public_posts"
+		return 0
+	fi
+	status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
+		"${PUBLIC_API_BASE_URL}/api/posts/${slug}")" || return 1
+	[[ "$status" == "200" ]]
 }
 
 verify_runtime() {
@@ -525,12 +598,7 @@ verify_runtime() {
 	restart_after="$(docker inspect --format '{{.RestartCount}}' "$APP_CONTAINER")" || return 1
 	[[ "$restart_before" == "$restart_after" ]] || return 1
 
-	for url in \
-			"${PUBLIC_API_BASE_URL}/api/posts?page=0&size=1" \
-			"${PUBLIC_API_BASE_URL}/api/posts?featured=true&page=0&size=1" \
-			"${PUBLIC_API_BASE_URL}/api/posts/${PUBLIC_DETAIL_SLUG}"; do
-		[[ "$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 "$url")" == "200" ]] || return 1
-	done
+	verify_public_api
 }
 
 recreate_app() {
@@ -558,58 +626,258 @@ rollback_release() {
 	log "phase=rollback status=SUCCESS revision=${rollback_revision} image=${rollback_image}"
 }
 
-finalize_candidate_release() {
-	local candidate_env="$1"
-	local processing_path="$2"
-	local succeeded_path="$3"
-	local mysql_id="$4"
-	local current_backup previous_backup="" previous_was_present=false recovery_failed=false
-
-	current_backup="$(mktemp "${TEMPORARY_DIRECTORY}/current-release-backup.XXXXXX")" || {
-		rollback_release "$RELEASE_ENV" "$mysql_id" && return 1
-		return 2
-	}
-	remember_temporary_path "$current_backup"
-	cp -- "$RELEASE_ENV" "$current_backup" && chmod 0600 "$current_backup" || {
-		rollback_release "$RELEASE_ENV" "$mysql_id" && return 1
-		return 2
-	}
-
+# This directory, unlike work/, survives signal cleanup. Publish all inputs
+# before changing the app. A separate empty marker blocks the other workers
+# without granting them access to release metadata.
+begin_transition() {
+	local candidate="$1" job="$2" mysql_id="$3"
+	local old_image
+	[[ ! -e "$TRANSITION" && ! -L "$TRANSITION" && ! -e "$PENDING_MARKER" && ! -L "$PENDING_MARKER" ]] || return 1
+	[[ -n "$mysql_id" ]] || return 1
+	old_image="$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" || return 1
+	runtime_image_matches "$old_image" || return 1
+	validate_release_env "$candidate" >/dev/null || return 1
 	if [[ -e "$PREVIOUS_RELEASE_ENV" ]]; then
-		validate_release_env "$PREVIOUS_RELEASE_ENV" >/dev/null || {
-			rollback_release "$current_backup" "$mysql_id" && return 1
-			return 2
-		}
-		previous_backup="$(mktemp "${TEMPORARY_DIRECTORY}/previous-release-backup.XXXXXX")" || {
-			rollback_release "$current_backup" "$mysql_id" && return 1
-			return 2
-		}
-		remember_temporary_path "$previous_backup"
-		cp -- "$PREVIOUS_RELEASE_ENV" "$previous_backup" && chmod 0600 "$previous_backup" || {
-			rollback_release "$current_backup" "$mysql_id" && return 1
-			return 2
-		}
-		previous_was_present=true
+		validate_release_env "$PREVIOUS_RELEASE_ENV" >/dev/null || return 1
 	fi
+	python3 -I - "$TRANSITION" "$PENDING_MARKER" "$RELEASE_ENV" "$PREVIOUS_RELEASE_ENV" \
+			"$candidate" "$job" "$mysql_id" <<'PY' || return 1
+import os
+from pathlib import Path
+import sys
+import tempfile
 
-	if atomic_install_release "$current_backup" "$PREVIOUS_RELEASE_ENV" \
-			&& atomic_install_release "$candidate_env" "$RELEASE_ENV" \
-			&& move_without_overwrite "$processing_path" "$succeeded_path"; then
+journal, marker, current, previous, target = map(Path, sys.argv[1:6])
+job, mysql_id = sys.argv[6:]
+stage = Path(tempfile.mkdtemp(dir=journal.parent / "work"))
+def save(name, content):
+    with (stage / name).open("xb") as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+
+def sync_dir(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+save("old.env", current.read_bytes())
+save("target.env", target.read_bytes())
+had_previous = previous.exists()
+if had_previous:
+    save("previous.env", previous.read_bytes())
+save("context", f"{job} {mysql_id} {int(had_previous)}\n".encode())
+sync_dir(stage)
+os.rename(stage, journal)
+sync_dir(journal.parent)
+marker.touch(mode=0o600, exist_ok=False)
+sync_dir(marker.parent)
+PY
+	load_transition
+}
+
+load_transition() {
+	local extra target_data target_revision job_path job_data
+	[[ -d "$TRANSITION" && ! -L "$TRANSITION" ]] || return 1
+	read -r transition_job transition_mysql transition_had_previous extra < "$TRANSITION/context" || return 1
+	[[ -z "$extra" && "$transition_mysql" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+	case "$transition_had_previous" in
+		1) validate_release_env "$TRANSITION/previous.env" >/dev/null || return 1 ;;
+		0) [[ ! -e "$TRANSITION/previous.env" ]] || return 1 ;;
+		*) return 1 ;;
+	esac
+	transition_old="$(validate_release_env "$TRANSITION/old.env" | sed -n '1p')" || return 1
+	target_data="$(validate_release_env "$TRANSITION/target.env")" || return 1
+	transition_target="$(printf '%s\n' "$target_data" | sed -n '1p')"
+	target_revision="$(printf '%s\n' "$target_data" | sed -n '2p')"
+	if [[ "$transition_job" == manual ]]; then
+		cmp -s "$TRANSITION/previous.env" "$TRANSITION/target.env" || return 1
 		return 0
 	fi
+	[[ "$transition_job" =~ ^[0-9a-f-]{36}\.json$ ]] || return 1
+	# If a crash followed the terminal rename, accept only that exact job.
+	local matches=0 directory
+	for directory in "$PROCESSING_DIRECTORY" "$SUCCEEDED_DIRECTORY" "$FAILED_DIRECTORY"; do
+		job_path="$directory/$transition_job"
+		[[ -e "$job_path" ]] || continue
+		[[ -f "$job_path" && ! -L "$job_path" ]] || return 1
+		job_data="$(validate_job "$job_path")" || return 1
+		[[ "$(printf '%s\n' "$job_data" | sed -n '2p')" == "$target_revision" \
+			&& "$(printf '%s\n' "$job_data" | sed -n '3p')" == "$transition_target" ]] || return 1
+		matches=$((matches + 1))
+	done
+	[[ "$matches" -eq 1 ]]
+}
 
-	rollback_release "$current_backup" "$mysql_id" || recovery_failed=true
-	atomic_install_release "$current_backup" "$RELEASE_ENV" || recovery_failed=true
-	if [[ "$previous_was_present" == "true" ]]; then
-		atomic_install_release "$previous_backup" "$PREVIOUS_RELEASE_ENV" || recovery_failed=true
+finish_transition() {
+	# Flush state and queue renames before retiring the last durable copy.
+	python3 -I - "$TRANSITION" "$PENDING_MARKER" "$RELEASE_ENV" "$PREVIOUS_RELEASE_ENV" \
+		"$PROCESSING_DIRECTORY" "$SUCCEEDED_DIRECTORY" "$FAILED_DIRECTORY" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import sys
+import uuid
+
+journal, marker, current, previous, *queues = map(Path, sys.argv[1:])
+def sync(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+sync(current)
+if previous.exists():
+    sync(previous)
+for directory in {current.parent, previous.parent, *queues}:
+    sync(directory)
+marker.unlink(missing_ok=True)
+sync(marker.parent)
+retired = journal.parent / "work" / ("resolved-" + str(uuid.uuid4()))
+os.rename(journal, retired)
+sync(journal.parent)
+shutil.rmtree(retired, ignore_errors=True)
+PY
+}
+
+install_if_changed() {
+	cmp -s "$1" "$2" || atomic_install_release "$1" "$2"
+}
+
+commit_transition() {
+	running_image_matches "$transition_target" || return 1
+	install_if_changed "$TRANSITION/old.env" "$PREVIOUS_RELEASE_ENV" || return 1
+	install_if_changed "$TRANSITION/target.env" "$RELEASE_ENV" || return 1
+	if [[ "$transition_job" != manual && ! -e "$SUCCEEDED_DIRECTORY/$transition_job" ]]; then
+		move_without_overwrite "$PROCESSING_DIRECTORY/$transition_job" \
+			"$SUCCEEDED_DIRECTORY/$transition_job" || return 1
+	fi
+	current_processing_path=""
+	# A cleanup error must never roll back an already-terminal delivery.
+	finish_transition || return 2
+}
+
+restore_transition() {
+	local reason="$1"
+	[[ "$transition_job" == manual || ! -e "$SUCCEEDED_DIRECTORY/$transition_job" ]] || return 1
+	# A crash while restoring must not promote a rejected candidate on restart.
+	python3 -I - "$TRANSITION" <<'PY' || return 1
+import os
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+(root / "restoring").touch(mode=0o600)
+os.fsync(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+PY
+	if ! running_image_matches "$transition_old"; then
+		rollback_release "$TRANSITION/old.env" "$transition_mysql" || return 1
+		running_image_matches "$transition_old" || return 1
+	fi
+	install_if_changed "$TRANSITION/old.env" "$RELEASE_ENV" || return 1
+	if [[ "$transition_had_previous" == 1 ]]; then
+		install_if_changed "$TRANSITION/previous.env" "$PREVIOUS_RELEASE_ENV" || return 1
 	else
-		rm -f -- "$PREVIOUS_RELEASE_ENV" || recovery_failed=true
+		rm -f -- "$PREVIOUS_RELEASE_ENV" || return 1
 	fi
+	if [[ "$transition_job" != manual && ! -e "$FAILED_DIRECTORY/$transition_job" ]]; then
+		mark_failed "$PROCESSING_DIRECTORY/$transition_job" "$reason" || return 1
+	fi
+	finish_transition
+}
 
-	if [[ "$recovery_failed" == "true" ]]; then
-		return 2
+activate_transition() {
+	if [[ "$transition_job" == manual ]]; then
+		rollback_release "$TRANSITION/target.env" "$transition_mysql"
+	else
+		recreate_app "$TRANSITION/target.env" "$transition_target" "$transition_mysql"
 	fi
+}
+
+apply_transition() {
+	local candidate="$1" job="$2" mysql_id="$3" commit_result
+	last_failure_reason="transition_preflight"
+	begin_transition "$candidate" "$job" "$mysql_id" || return 1
+	last_failure_reason="candidate_health"
+	if activate_transition; then
+		commit_transition && return 0
+		commit_result=$?
+		if [[ "$commit_result" -ne 1 ]]; then
+			last_failure_reason="deployment_recovery_required"
+			return 1
+		fi
+		last_failure_reason="release_state_failed_candidate_rolled_back"
+	fi
+	restore_transition "$last_failure_reason" || last_failure_reason="rollback_failed_manual_recovery_required"
 	return 1
+}
+
+recover_interrupted_deployment() {
+	local orphan name current_data current_image current_revision job_data
+	if [[ -e "$TRANSITION" || -L "$TRANSITION" ]]; then
+		load_transition || return 1
+		[[ "$(container_id "$MYSQL_CONTAINER")" == "$transition_mysql" ]] || return 1
+		# Never overwrite release files independently edited during an outage.
+		cmp -s "$RELEASE_ENV" "$TRANSITION/old.env" \
+			|| cmp -s "$RELEASE_ENV" "$TRANSITION/target.env" || return 1
+		if [[ -e "$PREVIOUS_RELEASE_ENV" ]]; then
+			cmp -s "$PREVIOUS_RELEASE_ENV" "$TRANSITION/old.env" \
+				|| cmp -s "$PREVIOUS_RELEASE_ENV" "$TRANSITION/previous.env" || return 1
+		elif [[ "$transition_had_previous" == 1 ]]; then
+			return 1
+		fi
+		# A crash is possible just before the marker was published or after
+		# it was removed. No other worker runs while we own the shared lock.
+		[[ -e "$PENDING_MARKER" ]] || (set -C; : > "$PENDING_MARKER") || return 1
+		if runtime_image_matches "$transition_old"; then
+			verify_runtime "$transition_old" "$transition_mysql" || return 1
+			restore_transition "interrupted_before_activation" || return 1
+			log "phase=recovery status=RESTORED"
+		elif runtime_image_matches "$transition_target"; then
+			if [[ -e "$TRANSITION/restoring" ]]; then
+				restore_transition "interrupted_during_rollback" || return 1
+				log "phase=recovery status=RESTORED"
+			else
+				[[ "$transition_job" == manual || ! -e "$FAILED_DIRECTORY/$transition_job" ]] || return 1
+				verify_runtime "$transition_target" "$transition_mysql" || return 1
+				commit_transition || return 1
+				log "phase=recovery status=COMMITTED"
+			fi
+		else
+			# An unknown running image is never replaced by guessing.
+			return 1
+		fi
+	elif [[ -e "$PENDING_MARKER" || -L "$PENDING_MARKER" ]]; then
+		return 1
+	fi
+	# No journal means no recorded transition. Do not replay orphan jobs.
+	for orphan in "$PROCESSING_DIRECTORY"/*.json; do
+		[[ -e "$orphan" || -L "$orphan" ]] || continue
+		[[ -f "$orphan" && ! -L "$orphan" ]] || return 1
+		job_data="$(validate_job "$orphan")" || return 1
+		current_data="$(validate_release_env "$RELEASE_ENV")" || return 1
+		current_image="$(printf '%s\n' "$current_data" | sed -n '1p')"
+		current_revision="$(printf '%s\n' "$current_data" | sed -n '2p')"
+		running_image_matches "$current_image" || return 1
+		name="${orphan##*/}"
+		[[ ! -e "$INCOMING_DIRECTORY/$name" && ! -e "$SUCCEEDED_DIRECTORY/$name" \
+			&& ! -e "$FAILED_DIRECTORY/$name" ]] || return 1
+		if [[ "$(printf '%s\n' "$job_data" | sed -n '2p')" == "$current_revision" \
+				&& "$(printf '%s\n' "$job_data" | sed -n '3p')" == "$current_image" ]]; then
+			move_without_overwrite "$orphan" "$SUCCEEDED_DIRECTORY/$name" || return 1
+			log "phase=recovery status=ALREADY_CURRENT job=$name"
+		else
+			mark_failed "$orphan" "interrupted_operator_retry_required" || return 1
+			failures=$((failures + 1))
+		fi
+	done
+}
+
+recovery_needed() {
+	[[ -e "$TRANSITION" || -L "$TRANSITION" || -e "$PENDING_MARKER" || -L "$PENDING_MARKER" ]] \
+		|| compgen -G "$PROCESSING_DIRECTORY/*.json" >/dev/null
 }
 
 process_job() {
@@ -617,7 +885,6 @@ process_job() {
 	local validation_output delivery_id revision image received_at not_before base_name processing_path
 	local current_output current_image current_revision current_schema candidate_env mysql_id migration_status
 	local ops_revision compatibility_status
-	local finalization_status
 
 	base_name="$(basename -- "$incoming_path")"
 	if [[ ! -f "$incoming_path" || -L "$incoming_path" ]]; then
@@ -672,13 +939,16 @@ process_job() {
 			&& current_schema="$(printf '%s\n' "$current_output" | sed -n '3p')" \
 			&& [[ "$current_schema" == "unchanged" ]]; then
 		if [[ "$current_image" == "$image" && "$current_revision" == "$revision" ]]; then
-			if move_without_overwrite "$processing_path" "${SUCCEEDED_DIRECTORY}/${base_name}"; then
+			if ! running_image_matches "$current_image"; then
+				last_failure_reason="runtime_release_mismatch"
+			elif move_without_overwrite "$processing_path" "${SUCCEEDED_DIRECTORY}/${base_name}"; then
 				current_processing_path=""
 				log "status=SUCCESS operation=already_current deliveryId=${delivery_id} revision=${revision} image=${image}"
 				exec 8>&-
 				return 0
+			else
+				last_failure_reason="already_current_state_move"
 			fi
-			last_failure_reason="already_current_state_move"
 		else
 			last_failure_reason="invalid_ops_state"
 			ops_revision="$(load_ops_revision)"
@@ -705,30 +975,11 @@ process_job() {
 					candidate_env="$(create_release_env "$image" "$revision")"
 					[[ -z "$candidate_env" ]] || remember_temporary_path "$candidate_env"
 					if [[ -n "$candidate_env" ]] && verify_compose_resolution "$candidate_env" "$image"; then
-						mysql_id="$(container_id "$MYSQL_CONTAINER")"
-						last_failure_reason="candidate_runtime"
-						if recreate_app "$candidate_env" "$image" "$mysql_id"; then
-							finalize_candidate_release \
-								"$candidate_env" \
-								"$processing_path" \
-								"${SUCCEEDED_DIRECTORY}/${base_name}" \
-								"$mysql_id"
-							finalization_status=$?
-							if [[ "$finalization_status" -eq 0 ]]; then
-								current_processing_path=""
-								log "status=SUCCESS deliveryId=${delivery_id} revision=${revision} image=${image}"
-								exec 8>&-
-								return 0
-							elif [[ "$finalization_status" -eq 2 ]]; then
-								last_failure_reason="release_state_recovery_failed_manual_recovery_required"
-							else
-								last_failure_reason="release_state_failed_candidate_rolled_back"
-							fi
-						else
-							last_failure_reason="candidate_health"
-							if ! rollback_release "$RELEASE_ENV" "$mysql_id"; then
-								last_failure_reason="rollback_failed_manual_recovery_required"
-							fi
+						if mysql_id="$(container_id "$MYSQL_CONTAINER")" \
+								&& apply_transition "$candidate_env" "$base_name" "$mysql_id"; then
+							log "status=SUCCESS deliveryId=${delivery_id} revision=${revision} image=${image}"
+							exec 8>&-
+							return 0
 						fi
 					fi
 				fi
@@ -738,7 +989,12 @@ process_job() {
 		fi
 	fi
 
-	mark_failed "$processing_path" "$last_failure_reason" || true
+	if [[ -e "$TRANSITION" || -e "$PENDING_MARKER" ]]; then
+		queue_blocked=true
+		log "status=FAILED reason=deployment_recovery_required job=$base_name"
+	elif [[ -e "$processing_path" ]]; then
+		mark_failed "$processing_path" "$last_failure_reason" || true
+	fi
 	exec 8>&-
 	return 1
 }
@@ -746,6 +1002,10 @@ process_job() {
 retry_failed_job() {
 	local delivery_id="$1"
 	local failed_path incoming_path validation_output timestamp history_path
+	if recovery_needed; then
+		log "status=FAILED reason=deployment_recovery_required"
+		return 1
+	fi
 	[[ "$delivery_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 1
 	failed_path="${FAILED_DIRECTORY}/${delivery_id}.json"
 	incoming_path="${INCOMING_DIRECTORY}/${delivery_id}.json"
@@ -767,6 +1027,10 @@ retry_failed_job() {
 
 show_status() {
 	local current_output previous_output
+	if recovery_needed; then
+		log "status=RECOVERY_REQUIRED"
+		return 1
+	fi
 	current_output="$(validate_release_env "$RELEASE_ENV")" || return 1
 	log "status=CURRENT revision=$(printf '%s\n' "$current_output" | sed -n '2p') image=$(printf '%s\n' "$current_output" | sed -n '1p')"
 	if previous_output="$(validate_release_env "$PREVIOUS_RELEASE_ENV" 2>/dev/null)"; then
@@ -777,20 +1041,20 @@ show_status() {
 }
 
 manual_rollback() {
-	local current_backup mysql_id
+	local mysql_id
 	exec 9>"$DOMAIN_LOCK_FILE" || return 1
 	flock -n 9 || return 1
 	exec 8>"$MAINTENANCE_LOCK_FILE" || return 1
 	flock -w "$MAINTENANCE_LOCK_TIMEOUT_SECONDS" 8 || return 1
-	validate_release_env "$RELEASE_ENV" >/dev/null || return 1
-	validate_release_env "$PREVIOUS_RELEASE_ENV" >/dev/null || return 1
-	current_backup="$(mktemp "${TEMPORARY_DIRECTORY}/rollback-current.XXXXXX")" || return 1
-	remember_temporary_path "$current_backup"
-	cp -- "$RELEASE_ENV" "$current_backup" || return 1
+	if recovery_needed; then
+		log "status=FAILED reason=deployment_recovery_required"
+		return 1
+	fi
 	mysql_id="$(container_id "$MYSQL_CONTAINER")" || return 1
-	rollback_release "$PREVIOUS_RELEASE_ENV" "$mysql_id" || return 1
-	atomic_install_release "$PREVIOUS_RELEASE_ENV" "$RELEASE_ENV" || return 1
-	atomic_install_release "$current_backup" "$PREVIOUS_RELEASE_ENV" || return 1
+	if ! apply_transition "$PREVIOUS_RELEASE_ENV" manual "$mysql_id"; then
+		log "status=FAILED operation=manual_image_rollback reason=$last_failure_reason"
+		return 1
+	fi
 	log "status=SUCCESS operation=manual_image_rollback schemaRollback=not_performed"
 }
 
@@ -828,6 +1092,20 @@ main() {
 		log "status=QUEUED reason=deploy_lock_busy"
 		return 0
 	fi
+	if recovery_needed; then
+		exec 8>"$MAINTENANCE_LOCK_FILE" || return 1
+		if ! flock -w "$MAINTENANCE_LOCK_TIMEOUT_SECONDS" 8; then
+			log "status=QUEUED reason=maintenance_lock_busy phase=recovery"
+			exec 8>&-
+			return 75
+		fi
+		if ! recover_interrupted_deployment; then
+			log "status=FAILED reason=deployment_recovery_required"
+			exec 8>&-
+			return 1
+		fi
+		exec 8>&-
+	fi
 
 	while true; do
 		shopt -s nullglob
@@ -846,6 +1124,8 @@ main() {
 }
 
 dispatch() {
+	umask 0077
+	ensure_private_workspace || return 1
 	case "${1:-run}" in
 		run) [[ $# -le 1 ]] || return 2; main ;;
 		status) [[ $# -eq 1 ]] || return 2; show_status ;;

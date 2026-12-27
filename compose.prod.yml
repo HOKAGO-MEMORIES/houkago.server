@@ -1,8 +1,15 @@
 x-houkago-server-image: &houkago-server-image
   image: ${HOUKAGO_SERVER_IMAGE:?Set HOUKAGO_SERVER_IMAGE in backend-release.env}
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   mysql:
+    logging: *logging
     image: mysql:8.4
     command:
       - --character-set-server=utf8mb4
@@ -23,7 +30,25 @@ services:
     networks:
       - houkago-internal
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$${MYSQL_ROOT_PASSWORD} || exit 1"]
+      # Probe the application database over TCP, including authentication.
+      # Only the temporary, owner-readable option file contains the password.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          umask 077
+          config=$$(mktemp /dev/shm/mysql-health.XXXXXXXX)
+          trap 'rm -f -- "$$config"' EXIT
+          value=$${MYSQL_PASSWORD//\\/\\\\}
+          value=$${value//\"/\\\"}
+          value=$${value//$'\n'/\\n}
+          value=$${value//$'\r'/\\r}
+          printf '[client]\npassword="%s"\n' "$$value" > "$$config"
+          unset value MYSQL_PASSWORD MYSQL_ROOT_PASSWORD
+          mysql --defaults-file="$$config" --protocol=TCP --host=127.0.0.1 \
+            --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE" \
+            --connect-timeout=3 --execute="SELECT 1" >/dev/null
       interval: 5s
       timeout: 5s
       retries: 30
@@ -31,6 +56,7 @@ services:
     restart: unless-stopped
 
   app:
+    logging: *logging
     <<: *houkago-server-image
     depends_on:
       mysql:
@@ -117,6 +143,7 @@ services:
     stop_grace_period: 30s
 
   sync:
+    logging: *logging
     <<: *houkago-server-image
     profiles:
       - sync
@@ -141,6 +168,7 @@ services:
       - houkago-internal
 
   asset-sync:
+    logging: *logging
     <<: *houkago-server-image
     profiles:
       - asset-sync
@@ -150,6 +178,7 @@ services:
       HOUKAGO_ASSET_PUBLICATION_ASSET_ROOT: ${HOUKAGO_PUBLIC_ASSET_ROOT:-/workspace/public-assets}
       HOUKAGO_ASSET_PUBLICATION_GENERATION_ID: ${HOUKAGO_ASSET_PUBLICATION_GENERATION_ID:-}
       HOUKAGO_ASSET_PUBLICATION_ACTION: ${HOUKAGO_ASSET_PUBLICATION_ACTION:-publish}
+      HOUKAGO_ASSET_PUBLICATION_RETAIN_GENERATIONS: ${HOUKAGO_ASSET_PUBLICATION_RETAIN_GENERATIONS:-5}
       TZ: Asia/Seoul
     volumes:
       - type: bind

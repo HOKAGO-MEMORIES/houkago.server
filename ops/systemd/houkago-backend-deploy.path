@@ -1,5 +1,7 @@
 [Unit]
 Description=Watch for Houkago backend deployment jobs
+# Run one recovery pass when the watcher starts, even with no incoming file.
+Wants=houkago-backend-deploy.service
 
 [Path]
 PathExistsGlob=/opt/houkago/deploy-jobs/incoming/*.json

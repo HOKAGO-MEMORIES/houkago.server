@@ -132,6 +132,7 @@ export HOUKAGO_REVALIDATE_SECRET="synthetic-worker-secret"
 export HOUKAGO_PUBLIC_ASSET_ROOT="$ASSET_ROOT_FIXTURE"
 export HOUKAGO_PUBLIC_ASSET_BASE_URL="https://backend.example.invalid"
 export HOUKAGO_MAINTENANCE_LOCK_FILE="$MAINTENANCE_LOCK_FIXTURE"
+export RUNTIME_DIRECTORY="$TEMPORARY_ROOT"
 export PATH="${FAKE_BIN_FIXTURE}:$PATH"
 
 # shellcheck source=houkago-content-sync-worker
@@ -633,7 +634,7 @@ test_database_sync_uses_sync_contract() (
 	: > "$arguments_file"
 	run_compose() {
 		printf '%s\n' "$@" > "$arguments_file"
-		printf 'status=SUCCESS commitHash=%s CREATED=0 UPDATED=0 TOUCHED=1 DELETED=0\n' "$SHA"
+		printf 'status=SUCCESS commitHash=%s CREATED=0 UPDATED=0 TOUCHED=1 DELETED=0 candidateCount=1 totalUpsertedCount=1\n' "$SHA"
 	}
 
 	output="$(run_one_shot_sync "$delivery_id" "$SHA")" \
@@ -646,6 +647,52 @@ test_database_sync_uses_sync_contract() (
 	[[ "$output" == *"phase=db_sync status=STARTED service=sync"* \
 		&& "$output" == *"phase=db_sync status=SUCCESS service=sync"* ]] \
 		|| fail "database sync boundary was not logged"
+	run_compose() {
+		printf 'status=SUCCESS commitHash=%s CREATED=0 UPDATED=0 TOUCHED=0 DELETED=0 candidateCount=0 totalUpsertedCount=0\n' "$SHA"
+	}
+	if run_one_shot_sync "$delivery_id" "$SHA" >/dev/null; then
+		fail "zero candidates must not activate a snapshot"
+	fi
+)
+
+test_public_api_smoke() (
+	local calls="${TEMPORARY_ROOT}/api-calls" list detail_status=200
+	curl() {
+		printf '%s\n' "${!#}" >> "$calls"
+		case "${!#}" in
+			*/actuator/health) printf '{"status":"UP"}' ;;
+			*'posts?page=0&size=1') printf '%s\n200' "$list" ;;
+			*'posts?featured=true&page=0&size=1') printf '200' ;;
+			*/posts/%EA%B8%80-1) printf '%s' "$detail_status" ;;
+			*) return 1 ;;
+		esac
+	}
+	ASSET_PUBLIC_POST_COUNT=1
+	list='{"content":[{"slug":"글-1"}],"totalElements":1}'
+	verify_public_api || fail "could not check public detail selected from the list"
+	grep -Fq '/posts/%EA%B8%80-1' "$calls" || fail "slug encoding"
+	detail_status=404
+	if verify_public_api; then fail "missing public detail"; fi
+	list='{"content":[],"totalElements":0}'
+	if verify_public_api; then fail "snapshot and API have different public counts"; fi
+	ASSET_PUBLIC_POST_COUNT=0
+	verify_public_api >/dev/null || fail "no published posts is a valid result"
+	for list in '{}' '{"content":[],"totalElements":3}' 'invalid'; do
+		if verify_public_api; then fail "invalid page"; fi
+	done
+)
+
+test_pending_deployment_preserves_queue() (
+	local incoming="${INCOMING_DIRECTORY}/blocked.json" code=0
+	reset_spool_files
+	: > "$incoming"
+	: > "$DEPLOY_PENDING"
+	main >/dev/null || code=$?
+	rm -f -- "$DEPLOY_PENDING"
+	assert_equals "75" "$code" "defer until release recovery"
+	assert_file "$incoming"
+	reset_spool_files
+	[[ "$TEMPORARY_DIRECTORY" != "$SPOOL_ROOT"* ]] || fail "host work directory must be separate"
 )
 
 prepare_asset_smoke_fixture() {
@@ -925,6 +972,8 @@ test_revalidation_failure_is_non_fatal
 test_manual_revalidation_only_calls_endpoint
 test_asset_commands_use_dedicated_asset_sync_contract
 test_database_sync_uses_sync_contract
+test_pending_deployment_preserves_queue
+test_public_api_smoke
 test_asset_http_smoke_contract
 test_zero_asset_smoke_is_explicitly_skipped
 test_publication_pipeline_case "success" "cccccccc-cccc-4ccc-8ccc-cccccccccccc" \

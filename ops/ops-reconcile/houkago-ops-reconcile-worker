@@ -1,4 +1,6 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -B
+
+from __future__ import annotations
 
 import contextlib
 import datetime as dt
@@ -6,9 +8,11 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -159,7 +164,13 @@ class OpsReconcileWorker:
 
     @property
     def temporary(self) -> Path:
-        return self.config.spool_root / ".tmp"
+        # The application must be able to publish jobs via spool/.tmp. It must
+        # never control a parent of files that this worker verifies or installs.
+        return self.config.state_root / "work"
+
+    @property
+    def deployment_pending(self) -> Path:
+        return self.config.maintenance_lock.parent / "deployment-pending"
 
     @property
     def current_state_path(self) -> Path:
@@ -175,6 +186,7 @@ class OpsReconcileWorker:
             *,
             git_user: bool = False,
             capture: bool = False,
+            stdin: BinaryIO | None = None,
             environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
         command = list(arguments)
         if git_user and os.geteuid() == 0 and self.config.server_git_user:
@@ -182,6 +194,7 @@ class OpsReconcileWorker:
         return subprocess.run(
             command,
             check=True,
+            stdin=stdin,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
             env=environment)
@@ -202,7 +215,6 @@ class OpsReconcileWorker:
             self.processing,
             self.succeeded,
             self.failed,
-            self.temporary,
             self.config.state_root,
             self.config.backup_root,
             self.config.maintenance_lock.parent,
@@ -210,6 +222,18 @@ class OpsReconcileWorker:
         for path in required:
             if not path.is_dir():
                 raise ReconcileError("missing_directory")
+        state = self.config.state_root.resolve()
+        spool = self.config.spool_root.resolve()
+        if state == spool or spool in state.parents or state in spool.parents:
+            raise ReconcileError("unsafe_worker_directory")
+        for path in (self.config.state_root, self.temporary):
+            if path == self.temporary:
+                path.mkdir(mode=0o700, exist_ok=True)
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ReconcileError("unsafe_worker_directory")
 
     @contextlib.contextmanager
     def locks(self):
@@ -237,6 +261,8 @@ class OpsReconcileWorker:
                             yield False
                             return
                         time.sleep(0.2)
+                if os.path.lexists(self.deployment_pending):
+                    raise ReconcileError("application_recovery_required")
                 yield True
 
     def validate_job(self, path: Path) -> dict[str, str]:
@@ -396,7 +422,7 @@ class OpsReconcileWorker:
             raise ReconcileError("compatibility_classifier_invalid") from exception
         path = directory / "classify_backend_changes.py"
         path.write_text(source, encoding="utf-8")
-        path.chmod(0o700)
+        path.chmod(0o600)
         return path
 
     def classify_range(
@@ -404,26 +430,32 @@ class OpsReconcileWorker:
             classifier_path: Path,
             base_revision: str,
             target_revision: str) -> dict[str, object]:
-        environment = {
-            "PATH": "/usr/bin:/bin",
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "safe.directory",
-            "GIT_CONFIG_VALUE_0": str(self.config.server_root),
-        }
+        # Open the reviewed source as the worker and pass only its bytes to
+        # Python. The classifier needs Git read access, never worker privileges
+        # or the Git user's supplementary groups (e.g. Docker).
+        command = []
+        if os.geteuid() == 0:
+            try:
+                account = pwd.getpwnam(self.config.server_git_user)
+            except KeyError as exception:
+                raise ReconcileError("unsafe_classifier_user") from exception
+            if not account.pw_uid or not account.pw_gid:
+                raise ReconcileError("unsafe_classifier_user")
+            command = [
+                "setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
+                "--clear-groups", "--no-new-privs", "--bounding-set=-all",
+            ]
+        command.extend([
+            sys.executable, "-I", "-B", "-", "classify-range",
+            "--repository", str(self.config.server_root),
+            "--base", base_revision, "--head", target_revision,
+        ])
         try:
-            completed = self.run_command(
-                [
-                    sys.executable,
-                    str(classifier_path),
-                    "classify-range",
-                    "--repository", str(self.config.server_root),
-                    "--base", base_revision,
-                    "--head", target_revision,
-                ],
-                capture=True,
-                environment=environment)
+            with classifier_path.open("rb") as source:
+                completed = self.run_command(
+                    command, capture=True, stdin=source, environment={"PATH": "/usr/bin:/bin"})
             result = json.loads(completed.stdout.decode("utf-8"))
-        except (subprocess.CalledProcessError, UnicodeError, json.JSONDecodeError) as exception:
+        except (OSError, subprocess.CalledProcessError, UnicodeError, json.JSONDecodeError) as exception:
             raise ReconcileError("compatibility_classifier_failed") from exception
         required = {
             "head_sha": str,
@@ -572,6 +604,7 @@ class OpsReconcileWorker:
                     if interpreter == "python3":
                         self.run_command([
                             interpreter,
+                            "-I",
                             "-c",
                             "compile(open(__import__('sys').argv[1], encoding='utf-8').read(), __import__('sys').argv[1], 'exec')",
                             str(staged[item.source]),
@@ -945,6 +978,9 @@ def main(arguments: list[str]) -> int:
         log(status="INTERRUPTED", reason=exception.reason)
         return 128
     except ReconcileError as exception:
+        if command == "run" and exception.reason == "application_recovery_required":
+            log(status="QUEUED", reason=exception.reason)
+            return 75
         log(status="FAILED", reason=exception.reason)
         return 1
 

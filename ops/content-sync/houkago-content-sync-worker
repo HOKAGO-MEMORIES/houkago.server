@@ -15,7 +15,8 @@ readonly INCOMING_DIRECTORY="${SPOOL_ROOT}/incoming"
 readonly PROCESSING_DIRECTORY="${SPOOL_ROOT}/processing"
 readonly SUCCEEDED_DIRECTORY="${SPOOL_ROOT}/succeeded"
 readonly FAILED_DIRECTORY="${SPOOL_ROOT}/failed"
-readonly TEMPORARY_DIRECTORY="${SPOOL_ROOT}/.tmp"
+# PrivateTmp isolates systemd runs. Manual runs use mktemp in the local temp directory.
+readonly TEMPORARY_DIRECTORY="${RUNTIME_DIRECTORY:-${TMPDIR:-/tmp}}"
 readonly LOCK_FILE="${SPOOL_ROOT}/worker.lock"
 readonly POSTS_ROOT="${HOUKAGO_POSTS_ROOT:-/opt/houkago/posts}"
 readonly SERVER_ROOT="${HOUKAGO_SERVER_ROOT:-/opt/houkago/server}"
@@ -26,7 +27,7 @@ readonly COMPOSE_PROJECT_NAME="${HOUKAGO_COMPOSE_PROJECT_NAME:-server}"
 readonly MAINTENANCE_LOCK_FILE="${HOUKAGO_MAINTENANCE_LOCK_FILE:-/opt/houkago/locks/backend-maintenance.lock}"
 readonly MAINTENANCE_LOCK_TIMEOUT_SECONDS="${HOUKAGO_MAINTENANCE_LOCK_TIMEOUT_SECONDS:-60}"
 readonly PUBLIC_API_BASE_URL="${HOUKAGO_PUBLIC_API_BASE_URL:-https://api.houkago.moe}"
-readonly PUBLIC_DETAIL_SLUG="${HOUKAGO_PUBLIC_DETAIL_SLUG:-boj-2342}"
+readonly DEPLOY_PENDING="${MAINTENANCE_LOCK_FILE%/*}/deployment-pending"
 readonly PUBLIC_ASSET_ROOT="${HOUKAGO_PUBLIC_ASSET_ROOT:-/opt/houkago/assets}"
 readonly PUBLIC_ASSET_BASE_URL_RAW="${HOUKAGO_PUBLIC_ASSET_BASE_URL:-$PUBLIC_API_BASE_URL}"
 readonly PUBLIC_ASSET_BASE_URL="${PUBLIC_ASSET_BASE_URL_RAW%/}"
@@ -243,13 +244,15 @@ verify_checkout_readable() {
 					exit 1
 				fi
 
-				unreadable_path="$(find "$root" \
+				# A valid post may itself be called build, dist or assets.
+				unreadable_path="$(find "$root" -mindepth 1 \
 					-type d \( \
 						-name ".*" -o \
-						-name node_modules -o \
-						-name dist -o \
-						-name build -o \
-						-name assets \
+						-path "$root/node_modules" -o \
+						-path "$root/dist" -o \
+						-path "$root/build" -o \
+						-path "$root/assets" -o \
+						\( -name assets -exec test -f "{}/../index.md" \; \) \
 					\) -prune -o \
 					-type f -name index.md ! -readable -print -quit)" || {
 					printf "HOUKAGO_UNREADABLE_PATH=.\n"
@@ -267,19 +270,43 @@ verify_checkout_readable() {
 }
 
 verify_public_api() {
-	local health_response list_status featured_status detail_status
-
+	local response slug status health_response
 	health_response="$(curl -fsS --max-time 10 http://127.0.0.1:8080/actuator/health 2>/dev/null)" || return 1
 	printf '%s' "$health_response" | grep -q '"status":"UP"' || return 1
-
-	list_status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
+	response="$(curl -fsS --max-time 15 -w '\n%{http_code}' \
 		"${PUBLIC_API_BASE_URL}/api/posts?page=0&size=1")" || return 1
-	featured_status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
-		"${PUBLIC_API_BASE_URL}/api/posts?featured=true&page=0&size=1")" || return 1
-	detail_status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
-		"${PUBLIC_API_BASE_URL}/api/posts/${PUBLIC_DETAIL_SLUG}")" || return 1
+	[[ "${response##*$'\n'}" == "200" ]] || return 1
+	slug="$(printf '%s' "${response%$'\n'*}" | python3 -I -c '
+import json
+import sys
+import unicodedata
+from urllib.parse import quote
 
-	[[ "$list_status" == "200" && "$featured_status" == "200" && "$detail_status" == "200" ]]
+try:
+    page = json.load(sys.stdin)
+    items, count = page["content"], page["totalElements"]
+    if (not isinstance(items, list) or type(count) is not int
+            or count < 0 or count != int(sys.argv[1]) or len(items) != min(count, 1)):
+        raise ValueError
+    if items:
+        slug = items[0]["slug"]
+        if (not isinstance(slug, str) or not 0 < len(slug) <= 200 or slug in (".", "..")
+                or any(c not in "._-" and unicodedata.category(c)[0] not in "LNM" for c in slug)):
+            raise ValueError
+        print(quote(slug, safe=""))
+except (ValueError, TypeError, KeyError):
+    raise SystemExit(1)
+' "$ASSET_PUBLIC_POST_COUNT")" || return 1
+	status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
+		"${PUBLIC_API_BASE_URL}/api/posts?featured=true&page=0&size=1")" || return 1
+	[[ "$status" == "200" ]] || return 1
+	if [[ -z "$slug" ]]; then
+		log "phase=detail_smoke status=SKIPPED reason=no_public_posts"
+		return 0
+	fi
+	status="$(curl -o /dev/null -sS -w '%{http_code}' --max-time 15 \
+		"${PUBLIC_API_BASE_URL}/api/posts/${slug}")" || return 1
+	[[ "$status" == "200" ]]
 }
 
 perform_frontend_revalidation_request() {
@@ -350,7 +377,7 @@ revalidate_frontend() {
 run_one_shot_sync() {
 	local delivery_id="$1"
 	local checkout_head="$2"
-	local sync_log sync_status
+	local sync_log sync_status summary
 
 	sync_log="$(mktemp "${TEMPORARY_DIRECTORY}/sync-${delivery_id}.XXXXXX.log")" || return 1
 	log "phase=db_sync status=STARTED service=sync deliveryId=${delivery_id} commitSha=${checkout_head}"
@@ -362,9 +389,10 @@ run_one_shot_sync() {
 	) 2>&1 | tee "$sync_log"
 	sync_status=${PIPESTATUS[0]}
 
+	summary="$(grep -F "status=SUCCESS commitHash=${checkout_head} " "$sync_log" | tail -n 1)"
 	if [[ "$sync_status" -ne 0 ]] \
-			|| ! grep -Fq "status=SUCCESS commitHash=${checkout_head}" "$sync_log" \
-			|| ! grep -Eq 'CREATED=[0-9]+ UPDATED=[0-9]+ TOUCHED=[0-9]+ DELETED=[0-9]+' "$sync_log"; then
+			|| ! grep -Eq 'CREATED=[0-9]+ UPDATED=[0-9]+ TOUCHED=[0-9]+ DELETED=[0-9]+ candidateCount=[1-9][0-9]* totalUpsertedCount=[1-9][0-9]*([[:space:]]|$)' <<< "$summary" \
+			|| [[ "$(extract_log_field "$summary" candidateCount)" != "$(extract_log_field "$summary" totalUpsertedCount)" ]]; then
 		rm -f -- "$sync_log"
 		return 1
 	fi
@@ -719,6 +747,10 @@ main() {
 	if ! flock -w "$MAINTENANCE_LOCK_TIMEOUT_SECONDS" 8; then
 		log "status=QUEUED reason=maintenance_lock_busy timeoutSeconds=${MAINTENANCE_LOCK_TIMEOUT_SECONDS}"
 		return 0
+	fi
+	if [[ -e "$DEPLOY_PENDING" || -L "$DEPLOY_PENDING" ]]; then
+		log "status=QUEUED reason=deployment_pending"
+		return 75
 	fi
 
 	recover_orphaned_jobs

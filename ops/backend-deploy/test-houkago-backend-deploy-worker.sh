@@ -5,6 +5,7 @@ set -euo pipefail
 readonly SCRIPT_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly WORKER_SCRIPT="${SCRIPT_DIRECTORY}/houkago-backend-deploy-worker"
 readonly SERVICE_UNIT="${SCRIPT_DIRECTORY}/../systemd/houkago-backend-deploy.service"
+readonly PATH_UNIT="${SCRIPT_DIRECTORY}/../systemd/houkago-backend-deploy.path"
 readonly TEMPORARY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/houkago-deploy-worker-test.XXXXXX")"
 readonly SPOOL_ROOT_FIXTURE="${TEMPORARY_ROOT}/deploy-jobs"
 readonly STATE_ROOT_FIXTURE="${TEMPORARY_ROOT}/deploy-state"
@@ -79,6 +80,7 @@ reset_spool() {
 }
 
 mkdir -p "$SERVER_ROOT_FIXTURE" "$STATE_ROOT_FIXTURE"
+chmod 0700 "$STATE_ROOT_FIXTURE"
 for directory in .tmp incoming processing succeeded failed; do
 	mkdir -p "${SPOOL_ROOT_FIXTURE}/${directory}"
 done
@@ -109,6 +111,32 @@ flock() {
 
 # shellcheck source=houkago-backend-deploy-worker
 source "$WORKER_SCRIPT"
+ensure_private_workspace
+
+# Keep every runtime assertion local, including interrupted deployment tests.
+active_image="$OLD_IMAGE"
+docker() {
+	case "$*" in
+		"image inspect --format {{.Id}} "*) printf '%s\n' "${!#}" ;;
+		"inspect --format {{.Image}} $APP_CONTAINER") printf '%s\n' "$active_image" ;;
+		"inspect --format {{.State.Running}} $APP_CONTAINER") printf 'true\n' ;;
+		"inspect --format {{.Id}} $MYSQL_CONTAINER") printf 'mysql-id\n' ;;
+		*) fail "unexpected Docker operation" ;;
+	esac
+}
+
+test_private_workspace() (
+	assert_equals "$STATE_ROOT/work" "$TEMPORARY_DIRECTORY" "private worker path"
+	[[ ! -L "$TEMPORARY_DIRECTORY" ]] || fail "symlink worker path"
+	chmod 0770 "$TEMPORARY_DIRECTORY"
+	if ensure_private_workspace 2>/dev/null; then fail "group writable work directory accepted"; fi
+	chmod 0700 "$TEMPORARY_DIRECTORY"
+	rmdir "$TEMPORARY_DIRECTORY"
+	ln -s "$SPOOL_ROOT/.tmp" "$TEMPORARY_DIRECTORY"
+	if dispatch status 2>/dev/null; then fail "spool symlink accepted by CLI"; fi
+	unlink "$TEMPORARY_DIRECTORY"
+	ensure_private_workspace || fail "workspace was not restored"
+)
 
 test_job_validation() {
 	local delivery_id="11111111-1111-4111-8111-111111111111"
@@ -154,6 +182,7 @@ test_successful_deploy_and_response_grace_order() (
 	verify_compose_resolution() { [[ "$2" == "$NEW_IMAGE" ]]; }
 	container_id() { printf 'mysql-id\n'; }
 	recreate_app() {
+		active_image="$2"
 		log "phase=app_recreate status=STARTED at=2026-08-13T00:00:07Z image=$2"
 		return 0
 	}
@@ -229,6 +258,7 @@ test_health_failure_rolls_back_without_changing_release() (
 	container_id() { printf 'mysql-id\n'; }
 	recreate_app() {
 		local count
+		active_image="$2"
 		count="$(cat "$call_count_file")"
 		count=$((count + 1))
 		printf '%s\n' "$count" > "$call_count_file"
@@ -327,22 +357,21 @@ test_release_state_failure_restores_app_and_state() (
 		[[ "$count" -ne 2 ]] || return 1
 		cp -- "$1" "$2"
 	}
+	recreate_app() { active_image="$2"; }
 	rollback_release() {
-		assert_equals "$OLD_IMAGE" "$(validate_release_env "$1" | sed -n '1p')" "rollback image"
+		active_image="$(validate_release_env "$1" | sed -n '1p')"
+		assert_equals "$OLD_IMAGE" "$active_image" "rollback image"
 		: > "$rollback_marker"
 	}
 
-	if finalize_candidate_release \
-			"$candidate_env" \
-			"$processing_path" \
-			"${SUCCEEDED_DIRECTORY}/$(basename "$processing_path")" \
-			"mysql-id"; then
+	if apply_transition "$candidate_env" "${processing_path##*/}" "mysql-id"; then
 		fail "release-state failure succeeded"
 	fi
 	assert_file "$rollback_marker"
 	assert_equals "$OLD_IMAGE" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "restored current image"
 	assert_equals "$NEXT_IMAGE" "$(validate_release_env "$PREVIOUS_RELEASE_ENV" | sed -n '1p')" "restored previous image"
-	assert_file "$processing_path"
+	assert_file "$FAILED_DIRECTORY/${processing_path##*/}"
+	[[ ! -e "$TRANSITION" && ! -e "$PENDING_MARKER" ]] || fail "restoration left a pending transition"
 )
 
 test_maintenance_lock_contention_keeps_job_queued() (
@@ -391,13 +420,194 @@ test_manual_rollback_swaps_release_state() (
 	write_release "$RELEASE_ENV" "$NEW_IMAGE" "$NEW_REVISION"
 	write_release "$PREVIOUS_RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
 	container_id() { printf 'mysql-id\n'; }
-	rollback_release() { return 0; }
+	active_image="$NEW_IMAGE"
+	rollback_release() { active_image="$(validate_release_env "$1" | sed -n '1p')"; }
 	manual_rollback >/dev/null || fail "manual rollback failed"
 	assert_equals "$OLD_IMAGE" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "rollback current image"
 	assert_equals "$NEW_IMAGE" "$(validate_release_env "$PREVIOUS_RELEASE_ENV" | sed -n '1p')" "rollback previous image"
 )
 
+test_manual_rollback_recovers_state_write_failure() (
+	local fail_at="$1" writes=0
+	reset_spool
+	write_release "$RELEASE_ENV" "$NEW_IMAGE" "$NEW_REVISION"
+	write_release "$PREVIOUS_RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+	active_image="$NEW_IMAGE"
+	rollback_release() { active_image="$(validate_release_env "$1" | sed -n '1p')"; }
+	atomic_install_release() {
+		writes=$((writes + 1))
+		[[ "$writes" != "$fail_at" ]] || return 1
+		cp -- "$1" "$2"
+	}
+	if manual_rollback >/dev/null; then fail "manual state failure reported success"; fi
+	[[ "$writes" -ge "$fail_at" ]] || fail "did not reach injected failure"
+	assert_equals "$NEW_IMAGE" "$active_image" "original running image"
+	assert_equals "$NEW_IMAGE" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "original current"
+	assert_equals "$OLD_IMAGE" "$(validate_release_env "$PREVIOUS_RELEASE_ENV" | sed -n '1p')" "original previous"
+	[[ ! -e "$TRANSITION" && ! -e "$PENDING_MARKER" ]] || fail "manual recovery left a pending transition"
+)
+
+test_manual_recovery_retains_backup_when_compensation_fails() (
+	local calls=0
+	reset_spool
+	write_release "$RELEASE_ENV" "$NEW_IMAGE" "$NEW_REVISION"
+	write_release "$PREVIOUS_RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+	active_image="$NEW_IMAGE"
+	rollback_release() {
+		calls=$((calls + 1))
+		[[ "$calls" != 2 ]] || return 1
+		active_image="$(validate_release_env "$1" | sed -n '1p')"
+	}
+	atomic_install_release() { return 1; }
+	if manual_rollback >/dev/null; then fail "failed compensation reported success"; fi
+	cleanup
+	assert_file "$TRANSITION/old.env"
+	assert_file "$TRANSITION/previous.env"
+	assert_file "$TRANSITION/restoring"
+	assert_file "$PENDING_MARKER"
+	[[ ! -s "$PENDING_MARKER" ]] || fail "pending marker leaked release information"
+	if manual_rollback >/dev/null; then fail "pending manual rollback was toggled"; fi
+	if show_status >/dev/null; then fail "pending state reported healthy"; fi
+	main >/dev/null || fail "worker did not finish interrupted restoration"
+	assert_equals "$NEW_IMAGE" "$active_image" "manual recovery selected rejected image"
+	[[ ! -e "$TRANSITION" && ! -e "$PENDING_MARKER" ]] || fail "manual recovery did not retire journal"
+)
+
+test_startup_reconciles_deploy_without_replaying() (
+	local interrupted_at="$1" delivery_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	local candidate="$TEMPORARY_DIRECTORY/recovery-candidate" name="$delivery_id.json"
+	reset_spool
+	write_release "$RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+	write_release "$PREVIOUS_RELEASE_ENV" "$NEXT_IMAGE" "$NEXT_REVISION"
+	write_release "$candidate" "$NEW_IMAGE" "$NEW_REVISION"
+	write_job "$PROCESSING_DIRECTORY" "$delivery_id" "$NEW_REVISION" "$NEW_IMAGE"
+	current_processing_path="$PROCESSING_DIRECTORY/$name"
+	begin_transition "$candidate" "$name" "mysql-id" || fail "could not persist transition"
+	cleanup
+	assert_file "$PROCESSING_DIRECTORY/$name"
+	assert_file "$PENDING_MARKER"
+	assert_file "$TRANSITION/old.env"
+	active_image="$NEW_IMAGE"
+	recreate_app() { fail "recovery replayed a deployment"; }
+	verify_runtime() { [[ "$1" == "$active_image" && "$2" == "mysql-id" ]]; }
+	case "$interrupted_at" in
+		after_rename)
+			mv "$PROCESSING_DIRECTORY/$name" "$SUCCEEDED_DIRECTORY/$name"
+			write_release "$PREVIOUS_RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+			write_release "$RELEASE_ENV" "$NEW_IMAGE" "$NEW_REVISION" ;;
+		between_writes)
+			write_release "$PREVIOUS_RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION" ;;
+		before_recreate) active_image="$OLD_IMAGE" ;;
+		unrelated_runtime)
+			active_image="$NEXT_IMAGE"
+			if main >/dev/null; then fail "unrelated running image accepted"; fi
+			assert_file "$PENDING_MARKER"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			assert_equals "$OLD_IMAGE" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "unexpected rotation"
+			active_image="$NEW_IMAGE" ;;
+		foreign_state)
+			write_release "$RELEASE_ENV" "$NEXT_IMAGE" "$NEXT_REVISION"
+			if main >/dev/null; then fail "unrelated release metadata overwritten"; fi
+			assert_file "$PENDING_MARKER"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			assert_equals "$NEXT_IMAGE" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "external state overwritten"
+			write_release "$RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION" ;;
+		mysql_changed)
+			container_id() { printf 'replacement'; }
+			if main >/dev/null; then fail "unrelated database container accepted"; fi
+			assert_file "$PENDING_MARKER"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			container_id() { printf 'mysql-id'; } ;;
+		unhealthy)
+			verify_runtime() { return 1; }
+			if main >/dev/null; then fail "unhealthy image was promoted"; fi
+			assert_file "$PENDING_MARKER"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			verify_runtime() { return 0; } ;;
+		contended)
+			flock_mode=busy
+			main >/dev/null || fail "busy domain lock failed"
+			assert_file "$PENDING_MARKER"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			local code=0
+			flock() { [[ "$1" != "-w" ]]; }
+			main >/dev/null || code=$?
+			assert_equals "75" "$code" "recovery lock did not request a bounded retry"
+			assert_file "$PROCESSING_DIRECTORY/$name"
+			flock() { return 0; } ;;
+		*) fail "unknown interruption point" ;;
+	esac
+	current_processing_path=""
+	main >/dev/null || fail "recovery failed at $interrupted_at"
+	if [[ "$interrupted_at" == before_recreate ]]; then
+		assert_file "$FAILED_DIRECTORY/$name"
+		assert_equals "$NEXT_IMAGE" "$(validate_release_env "$PREVIOUS_RELEASE_ENV" | sed -n '1p')" "previous after interruption"
+	else
+		assert_file "$SUCCEEDED_DIRECTORY/$name"
+		assert_equals "$OLD_IMAGE" "$(validate_release_env "$PREVIOUS_RELEASE_ENV" | sed -n '1p')" "previous after recovery"
+	fi
+	assert_equals "$active_image" "$(validate_release_env "$RELEASE_ENV" | sed -n '1p')" "current after recovery"
+	[[ ! -e "$TRANSITION" && ! -e "$PENDING_MARKER" ]] || fail "startup recovery left a pending transition"
+	main >/dev/null || fail "second startup did not converge"
+)
+
+test_orphan_requires_running_image_and_never_replays() (
+	local delivery_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	reset_spool
+	write_release "$RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+	write_job "$PROCESSING_DIRECTORY" "$delivery_id" "$OLD_REVISION" "$OLD_IMAGE"
+	recreate_app() { fail "orphan was redeployed"; }
+	active_image="$NEXT_IMAGE"
+	if main >/dev/null; then fail "orphan runtime mismatch ignored"; fi
+	assert_file "$PROCESSING_DIRECTORY/$delivery_id.json"
+	active_image="$OLD_IMAGE"
+	main >/dev/null || fail "already applied orphan not resolved"
+	assert_file "$SUCCEEDED_DIRECTORY/$delivery_id.json"
+	reset_spool
+	write_job "$PROCESSING_DIRECTORY" "$delivery_id" "$NEW_REVISION" "$NEW_IMAGE"
+	if main >/dev/null; then fail "unapplied orphan was reported successful"; fi
+	assert_file "$FAILED_DIRECTORY/$delivery_id.json"
+)
+
+test_same_release_detects_drift() (
+	local delivery_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	reset_spool
+	write_release "$RELEASE_ENV" "$OLD_IMAGE" "$OLD_REVISION"
+	write_job "$INCOMING_DIRECTORY" "$delivery_id" "$OLD_REVISION" "$OLD_IMAGE"
+	active_image="$NEW_IMAGE"
+	wait_until_not_before() { return 0; }
+	if process_job "$INCOMING_DIRECTORY/$delivery_id.json" >/dev/null; then fail "stale release metadata accepted"; fi
+	assert_file "$FAILED_DIRECTORY/$delivery_id.json"
+)
+
+test_smoke_uses_actual_public_post() (
+	local page='{"content":[{"slug":"새글-1"}],"totalElements":3}'
+	local detail_status=200 requests="$TEMPORARY_ROOT/smoke-requests"
+	curl() {
+		printf '%s\n' "${!#}" >> "$requests"
+		case "${!#}" in
+			*'?page=0&size=1') printf '%s\n200' "$page" ;;
+			*'?featured=true&page=0&size=1') printf '200' ;;
+			*'/api/posts/%EC%83%88%EA%B8%80-1') printf '%s' "$detail_status" ;;
+			*) return 1 ;;
+		esac
+	}
+	verify_public_api || fail "real public post was not selected"
+	grep -Fq '/api/posts/%EC%83%88%EA%B8%80-1' "$requests" || fail "slug was not encoded"
+	detail_status=404
+	if verify_public_api; then fail "detail 404 passed"; fi
+	page='{"content":[],"totalElements":0}'
+	: > "$requests"
+	verify_public_api >/dev/null || fail "empty blog failed"
+	[[ "$(wc -l < "$requests")" -eq 2 ]] || fail "empty blog requested a detail"
+	for page in '{}' '{"content":[],"totalElements":1}' '{"content":[{"slug":".."}],"totalElements":1}'; do
+		if verify_public_api >/dev/null; then fail "invalid public page passed"; fi
+	done
+)
+
 test_service_security_contract() {
+	grep -Fxq 'Wants=houkago-backend-deploy.service' "$PATH_UNIT" || fail "missing startup recovery"
+	grep -Fxq 'Restart=on-failure' "$SERVICE_UNIT" || fail "missing crash recovery"
 	grep -Fxq 'User=root' "$SERVICE_UNIT" || fail "deploy worker service must own root release state"
 	grep -Eq '^UMask=0*077$' "$SERVICE_UNIT" || fail "deploy worker UMask must be restrictive"
 	grep -Fq 'ProtectSystem=strict' "$SERVICE_UNIT" || fail "missing systemd filesystem protection"
@@ -408,7 +618,7 @@ test_service_security_contract() {
 		|| fail "server secrets must remain read-only"
 	grep -Eq '^ReadOnlyPaths=.* /opt/houkago/env/backend-deploy-worker\.env([[:space:]]|$)' "$SERVICE_UNIT" \
 		|| fail "deploy worker secrets must remain read-only"
-	grep -Eq '^ReadOnlyPaths=.* /opt/houkago/ops-state/current\.json([[:space:]]|$)' "$SERVICE_UNIT" \
+	grep -Eq '^ReadOnlyPaths=.* /opt/houkago/ops-state([[:space:]]|$)' "$SERVICE_UNIT" \
 		|| fail "Ops release state must remain read-only"
 	grep -Eq '^ReadWritePaths=.* /opt/houkago/server/\.git([[:space:]]|$)' "$SERVICE_UNIT" \
 		|| fail "server Git metadata must be writable for the migration gate fetch"
@@ -518,6 +728,7 @@ test_cross_release_classifier_contract() (
 	[[ -n "$control" && -n "$mixed" && -n "$unknown" ]] || fail "compatibility fixture revisions missing"
 )
 
+test_private_workspace
 test_job_validation
 test_successful_deploy_and_response_grace_order
 test_same_release_is_noop
@@ -531,6 +742,15 @@ test_maintenance_lock_contention_keeps_job_queued
 test_cleanup_recovers_processing_job
 test_main_drains_multiple_jobs_in_order
 test_manual_rollback_swaps_release_state
+test_manual_rollback_recovers_state_write_failure 1
+test_manual_rollback_recovers_state_write_failure 2
+test_manual_recovery_retains_backup_when_compensation_fails
+for interrupted_at in before_recreate between_writes after_rename unrelated_runtime foreign_state mysql_changed unhealthy contended; do
+	test_startup_reconciles_deploy_without_replaying "$interrupted_at"
+done
+test_orphan_requires_running_image_and_never_replays
+test_same_release_detects_drift
+test_smoke_uses_actual_public_post
 test_service_security_contract
 test_compose_resolution_requires_shared_asset_sync_image
 test_cross_release_classifier_contract

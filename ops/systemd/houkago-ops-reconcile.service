@@ -12,14 +12,16 @@ Group=root
 WorkingDirectory=/opt/houkago/server
 ExecStart=/usr/local/sbin/houkago-ops-reconcile-worker
 TimeoutStartSec=20min
-Restart=no
+Restart=on-failure
+RestartPreventExitStatus=1 2
+RestartSec=30s
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=/opt/houkago/deploy-jobs/ops /opt/houkago/ops-state /opt/houkago/backups/ops /opt/houkago/locks /opt/houkago/server /opt/houkago/runtime /usr/local/sbin /etc/systemd/system /etc/nginx/conf.d /etc/nginx/snippets /run/nginx.pid /var/log/nginx
-ReadOnlyPaths=/opt/houkago/env/server.env /opt/houkago/env/backend-release.env /opt/houkago/env/ops-reconcile-worker.env
+ReadOnlyPaths=/opt/houkago/env
 
 [Install]
 WantedBy=multi-user.target
