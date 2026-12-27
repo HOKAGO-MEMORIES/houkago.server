@@ -27,6 +27,8 @@ services:
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+09:00
       - --require-secure-transport=ON
+      - --tls-certificates-enforced-validation=ON
+      - --ssl-ca=/run/db-tls/chain.pem
       - --ssl-cert=/run/db-tls/server-cert.pem
       - --ssl-key=/run/db-tls/server-key.pem
       - --pid-file=/run/db-pid/mysqld.pid

@@ -223,8 +223,9 @@ same file. Mutable tags are not accepted by the deploy worker.
 Before the first production start, provision a server-only TLS bundle. Run the reviewed
 `ops/ci/prepare-mysql-tls.sh` as root with Bash and OpenSSL on Linux. Supply a **new** directory
 outside the checkout and the locally available immutable JRE image ID (the backend image
-contains `keytool`). The script refuses to overwrite a directory. It discards the signing key
-and outputs a server key, a certificate for `mysql` and `127.0.0.1`, the public CA, and a public-only
+contains `keytool`). The script refuses to overwrite a directory. It discards both signing keys
+and outputs a server key, a certificate for `mysql` and `127.0.0.1` with its issuing intermediate,
+the public root CA, the verification chain, and a public-only
 PKCS#12 trust store. Verify that the selected MySQL image uses UID/GID 999 before provisioning.
 
 ```bash
@@ -233,7 +234,7 @@ bash ops/ci/prepare-mysql-tls.sh /opt/houkago/mysql-tls "$VERIFIED_JRE_IMAGE_ID"
 openssl x509 -in /opt/houkago/mysql-tls/server/server-cert.pem -noout -enddate -checkend 7776000
 ```
 
-MySQL requires secure transport. Both JDBC clients and the TCP healthcheck verify the server
+MySQL requires secure transport and checks its certificate chain at startup. Both JDBC clients and the TCP healthcheck verify the server
 identity. The database authenticates users with passwords. Client certificates are not required.
 Only MySQL receives the server key. Its PID file lives in a private tmpfs. Check the certificate
 regularly and start renewal at least 90 days before expiry. For a live rollout or rotation,
