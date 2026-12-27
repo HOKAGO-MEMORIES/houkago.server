@@ -30,3 +30,6 @@ Read metadata headers first and follow `related_docs` when the change crosses bo
 - Public APIs must not expose draft, private, archived, or deleted posts.
 - Internal endpoints must be protected.
 - Never commit secrets, tokens, deploy credentials, private keys, or production environment values.
+- Codex uses only `ssh oracle-readonly` for routine Oracle checks. If access is insufficient,
+  wait for the user to name and authorize another SSH alias for the specific task. Never fall back
+  to a privileged key or reuse an earlier task's authorization.
