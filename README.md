@@ -218,6 +218,31 @@ Create the secret-free release file from `ops/backend-deploy/backend-release.env
 the exact published digest and matching full Git revision. `app` and `sync` resolve through this
 same file. Mutable tags are not accepted by the deploy worker.
 
+### MySQL transport security
+
+Before the first production start, provision a server-only TLS bundle. Run the reviewed
+`ops/ci/prepare-mysql-tls.sh` as root with Bash and OpenSSL on Linux. Supply a **new** directory
+outside the checkout and the locally available immutable JRE image ID (the backend image
+contains `keytool`). The script refuses to overwrite a directory. It discards the signing key
+and outputs a server key, a certificate for `mysql` and `127.0.0.1`, the public CA, and a public-only
+PKCS#12 trust store. Verify that the selected MySQL image uses UID/GID 999 before provisioning.
+
+```bash
+# First installation only. Check the script and image ID before running as root.
+bash ops/ci/prepare-mysql-tls.sh /opt/houkago/mysql-tls "$VERIFIED_JRE_IMAGE_ID"
+openssl x509 -in /opt/houkago/mysql-tls/server/server-cert.pem -noout -enddate -checkend 7776000
+```
+
+MySQL requires secure transport. Both JDBC clients and the TCP healthcheck verify the server
+identity. The database authenticates users with passwords. Client certificates are not required.
+Only MySQL receives the server key. Its PID file lives in a private tmpfs. Check the certificate
+regularly and start renewal at least 90 days before expiry. For a live rollout or rotation,
+follow the [Oracle maintenance guide](https://github.com/HOKAGO-MEMORIES/houkago.docs/blob/main/operations/oracle/security-hardening.md).
+Recreate both MySQL and the app under the maintenance lock after
+backing up and verifying restore. Keep the old bundle and descriptor together for rollback.
+
+### First start
+
 Before manual resync, check the posts checkout status and commit hash:
 
 ```bash

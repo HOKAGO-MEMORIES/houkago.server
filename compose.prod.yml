@@ -7,6 +7,17 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+# Only the public CA is shared with database clients.
+x-db-trust: &db-trust
+  type: bind
+  source: /opt/houkago/mysql-tls/client.p12
+  target: /run/db-trust.p12
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-db-url: &db-url "jdbc:mysql://mysql:3306/${MYSQL_DATABASE:?Set MYSQL_DATABASE in server.env}?sslMode=VERIFY_IDENTITY&trustCertificateKeyStoreUrl=file:/run/db-trust.p12&trustCertificateKeyStoreType=PKCS12&fallbackToSystemTrustStore=false"
+
 services:
   mysql:
     logging: *logging
@@ -15,6 +26,13 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
       - --default-time-zone=+09:00
+      - --require-secure-transport=ON
+      - --ssl-cert=/run/db-tls/server-cert.pem
+      - --ssl-key=/run/db-tls/server-key.pem
+      - --pid-file=/run/db-pid/mysqld.pid
+    # Dedicated volatile directory for the mysql:8.4 service user.
+    tmpfs:
+      - /run/db-pid:uid=999,gid=999,mode=0700,size=1m,noexec,nosuid,nodev
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in server.env}
       MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER in server.env}
@@ -27,6 +45,12 @@ services:
       - type: bind
         source: /opt/houkago/mysql
         target: /var/lib/mysql
+      - type: bind
+        source: /opt/houkago/mysql-tls/server
+        target: /run/db-tls
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - houkago-internal
     healthcheck:
@@ -47,6 +71,7 @@ services:
           printf '[client]\npassword="%s"\n' "$$value" > "$$config"
           unset value MYSQL_PASSWORD MYSQL_ROOT_PASSWORD
           mysql --defaults-file="$$config" --protocol=TCP --host=127.0.0.1 \
+            --ssl-mode=VERIFY_IDENTITY --ssl-ca=/run/db-tls/ca.pem \
             --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE" \
             --connect-timeout=3 --execute="SELECT 1" >/dev/null
       interval: 5s
@@ -63,7 +88,7 @@ services:
         condition: service_healthy
     environment:
       SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-docker}
-      HOUKAGO_DB_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:?Set MYSQL_DATABASE in server.env}
+      HOUKAGO_DB_URL: *db-url
       HOUKAGO_DB_USERNAME: ${MYSQL_USER:?Set MYSQL_USER in server.env}
       HOUKAGO_DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in server.env}
       HOUKAGO_RESYNC_ENABLED: ${HOUKAGO_RESYNC_ENABLED:-false}
@@ -89,6 +114,7 @@ services:
     ports:
       - "127.0.0.1:${APP_HOST_PORT:-8080}:8080"
     volumes:
+      - *db-trust
       - type: bind
         source: /opt/houkago/posts
         target: ${HOUKAGO_RESYNC_POSTS_ROOT:-/workspace/houkago.posts}
@@ -152,7 +178,7 @@ services:
         condition: service_healthy
     environment:
       SPRING_PROFILES_ACTIVE: docker,sync
-      HOUKAGO_DB_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:?Set MYSQL_DATABASE in server.env}
+      HOUKAGO_DB_URL: *db-url
       HOUKAGO_DB_USERNAME: ${MYSQL_USER:?Set MYSQL_USER in server.env}
       HOUKAGO_DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in server.env}
       HOUKAGO_RESYNC_ENABLED: "true"
@@ -160,6 +186,7 @@ services:
       HOUKAGO_RESYNC_COMMIT_HASH: ${HOUKAGO_RESYNC_COMMIT_HASH:-}
       TZ: Asia/Seoul
     volumes:
+      - *db-trust
       - type: bind
         source: /opt/houkago/posts
         target: ${HOUKAGO_RESYNC_POSTS_ROOT:-/workspace/houkago.posts}
