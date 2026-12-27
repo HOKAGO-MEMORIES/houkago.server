@@ -283,7 +283,9 @@ atomic_install_release() {
 run_compose_with_release() {
 	local release_path="$1"
 	shift
-	env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION docker compose \
+	# Worker spool paths are host paths. Compose must read container paths from server.env.
+	env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+		-u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose \
 		--project-name "$COMPOSE_PROJECT_NAME" \
 		--env-file "$SERVER_ENV" \
 		--env-file "$release_path" \
@@ -309,6 +311,19 @@ if services.get("sync", {}).get("image") != expected:
     raise SystemExit(1)
 if services.get("asset-sync", {}).get("image") != expected:
     raise SystemExit(1)
+app = services["app"]
+env = app.get("environment", {})
+root = env.get("HOUKAGO_DEPLOY_SPOOL_ROOT", "").rstrip("/")
+ops = env.get("HOUKAGO_OPS_SPOOL_ROOT", "").rstrip("/")
+if not root.startswith("/") or ops != root + "/ops":
+    raise SystemExit("Ops spool must be nested in the app deployment spool")
+mounts = {v["target"]: v for v in app.get("volumes", [])}
+if root not in mounts or mounts[root].get("read_only", False):
+    raise SystemExit("Missing writable deployment spool")
+for directory in (root, ops):
+    for state in ("processing", "succeeded", "failed"):
+        if not mounts.get(directory + "/" + state, {}).get("read_only"):
+            raise SystemExit("Missing read-only job state mount")
 ' "$expected_image"
 }
 

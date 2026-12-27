@@ -630,13 +630,34 @@ test_service_security_contract() {
 	! grep -Eq '(^|[[:space:]])eval([[:space:]]|$)' "$WORKER_SCRIPT" || fail "worker must not eval payload"
 }
 
+test_compose_environment_does_not_override_container_paths() (
+	local fake_bin="$TEMPORARY_ROOT/compose-bin"
+	mkdir -p "$fake_bin"
+	cat > "$fake_bin/docker" <<'SH'
+#!/bin/sh
+test "$1" = compose && test -z "${HOUKAGO_DEPLOY_SPOOL_ROOT+x}${HOUKAGO_OPS_SPOOL_ROOT+x}"
+SH
+	chmod 0755 "$fake_bin/docker"
+	export HOUKAGO_DEPLOY_SPOOL_ROOT="$SPOOL_ROOT_FIXTURE" HOUKAGO_OPS_SPOOL_ROOT="$SPOOL_ROOT_FIXTURE/ops"
+	PATH="$fake_bin:$PATH" run_compose_with_release "$RELEASE_ENV" config --quiet \
+		|| fail "Compose inherited the host spool path"
+)
+
 test_compose_resolution_requires_shared_asset_sync_image() (
-	local asset_image="$NEW_IMAGE"
+	local asset_image="$NEW_IMAGE" ops_root="/jobs/ops" protected=true
 	run_compose_with_release() {
 		[[ " $* " == *" --profile sync --profile asset-sync config --format json "* ]] \
 			|| fail "Compose resolution did not include both one-shot profiles"
-		printf '{"services":{"app":{"image":"%s"},"sync":{"image":"%s"},"asset-sync":{"image":"%s"}}}\n' \
-			"$NEW_IMAGE" "$NEW_IMAGE" "$asset_image"
+		python3 -I - "$NEW_IMAGE" "$asset_image" "$ops_root" "$protected" <<'PY'
+import json
+import sys
+_, image, asset, ops, protected = sys.argv
+app = {"image": image, "environment": {"HOUKAGO_DEPLOY_SPOOL_ROOT": "/jobs", "HOUKAGO_OPS_SPOOL_ROOT": ops},
+       "volumes": [{"target": "/jobs"}] + [
+           {"target": root + "/" + state, "read_only": protected == "true"}
+           for root in ("/jobs", ops) for state in ("processing", "succeeded", "failed")]}
+print(json.dumps({"services": {"app": app, "sync": {"image": image}, "asset-sync": {"image": asset}}}))
+PY
 	}
 
 	verify_compose_resolution "$RELEASE_ENV" "$NEW_IMAGE" \
@@ -644,6 +665,16 @@ test_compose_resolution_requires_shared_asset_sync_image() (
 	asset_image="$OLD_IMAGE"
 	if verify_compose_resolution "$RELEASE_ENV" "$NEW_IMAGE"; then
 		fail "mismatched asset-sync image was accepted"
+	fi
+	asset_image="$NEW_IMAGE"
+	ops_root="/unrelated/ops"
+	if verify_compose_resolution "$RELEASE_ENV" "$NEW_IMAGE" 2>/dev/null; then
+		fail "split app and ops spool roots were accepted"
+	fi
+	ops_root="/jobs/ops"
+	protected=false
+	if verify_compose_resolution "$RELEASE_ENV" "$NEW_IMAGE" 2>/dev/null; then
+		fail "writable worker state mounts were accepted"
 	fi
 )
 
@@ -752,6 +783,7 @@ test_orphan_requires_running_image_and_never_replays
 test_same_release_detects_drift
 test_smoke_uses_actual_public_post
 test_service_security_contract
+test_compose_environment_does_not_override_container_paths
 test_compose_resolution_requires_shared_asset_sync_image
 test_cross_release_classifier_contract
 

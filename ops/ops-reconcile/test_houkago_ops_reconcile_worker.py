@@ -225,6 +225,14 @@ class OpsReconcileWorkerTest(unittest.TestCase):
         git(self.source, "push", "origin", "main")
         return revision
 
+    def test_compose_validation_does_not_inherit_host_spool_paths(self):
+        worker = MODULE.OpsReconcileWorker(self.config)
+        overrides = {"HOUKAGO_DEPLOY_SPOOL_ROOT": "/host/jobs", "HOUKAGO_OPS_SPOOL_ROOT": "/host/jobs/ops"}
+        with mock.patch.dict(os.environ, overrides), mock.patch.object(worker, "run_command") as run:
+            worker.validate_staged({"compose.prod.yml": self.source / "compose.prod.yml"})
+            self.assertEqual(run.call_args.args[0][:2], ["docker", "compose"])
+            self.assertTrue(overrides.keys().isdisjoint(run.call_args.kwargs["environment"]))
+
     def test_success_installs_only_changed_allowlist_and_updates_separate_state(self):
         delivery_id, _ = self.write_job(self.worker.incoming)
 

@@ -587,6 +587,9 @@ class OpsReconcileWorker:
         environment = os.environ.copy()
         environment.pop("HOUKAGO_SERVER_IMAGE", None)
         environment.pop("HOUKAGO_SERVER_REVISION", None)
+        # Host worker paths must not override the app's container paths in server.env.
+        environment.pop("HOUKAGO_DEPLOY_SPOOL_ROOT", None)
+        environment.pop("HOUKAGO_OPS_SPOOL_ROOT", None)
         try:
             self.run_command([
                 "docker", "compose",
