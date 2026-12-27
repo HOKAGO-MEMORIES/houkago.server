@@ -43,6 +43,9 @@ tls = [m for m in source["volumes"] if m["target"] == "/run/db-tls"]
 if tls or any(opt.startswith(("--ssl-", "--require-secure-transport")) for opt in source["command"]):
     assert len(tls) == 1 and tls[0]["read_only"] and not tls[0]["bind"]["create_host_path"]
     assert "--require-secure-transport=ON" in source["command"]
+    if any(opt.startswith(("--ssl-ca=", "--tls-certificates-enforced-validation")) for opt in source["command"]):
+        assert "--ssl-ca=/run/db-tls/chain.pem" in source["command"]
+        assert "--tls-certificates-enforced-validation=ON" in source["command"]
     assert "--ssl-mode=VERIFY_IDENTITY" in source["healthcheck"]["test"][-1]
     for name in ("app", "sync"):
         client = services[name]
@@ -67,6 +70,17 @@ database up -d --wait --wait-timeout 90
 container="$(database ps -q mysql)"
 test -n "$container"
 check="$(docker inspect --format '{{index .Config.Healthcheck.Test 3}}' "$container")"
+if docker inspect --format '{{json .Config.Cmd}}' "$container" | grep -q -- '--tls-certificates-enforced-validation=ON'; then
+    # Only the disposable image's --initialize-insecure phase may log MY-010453.
+    # Check every other startup warning, including failed issuer verification.
+    docker logs "$container" 2>&1 | awk '
+        /\[ERROR\]/ || (/\[Warning\]/ && !/\[MY-010453\]/) {
+            print "Unexpected MySQL startup warning or error" > "/dev/stderr"
+            failed = 1
+        }
+        END { exit failed }
+    '
+fi
 if docker exec -e MYSQL_PASSWORD=wrong "$container" bash -ec "$check" >/dev/null 2>&1; then
     echo "Database check must fail on wrong credentials" >&2
     exit 1
