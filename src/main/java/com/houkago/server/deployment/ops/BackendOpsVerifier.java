@@ -1,17 +1,16 @@
 package com.houkago.server.deployment.ops;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 public class BackendOpsVerifier {
 
@@ -64,8 +63,7 @@ public class BackendOpsVerifier {
 			if (root == null || !root.isObject()) {
 				throw new BackendOpsValidationException("Operations reconcile payload must be an object");
 			}
-			Set<String> fields = new HashSet<>();
-			root.fieldNames().forEachRemaining(fields::add);
+			Set<String> fields = Set.copyOf(root.propertyNames());
 			if (!PAYLOAD_FIELDS.equals(fields)) {
 				throw new BackendOpsValidationException("Operations reconcile payload fields are invalid");
 			}
@@ -74,7 +72,7 @@ public class BackendOpsVerifier {
 		catch (BackendOpsValidationException exception) {
 			throw exception;
 		}
-		catch (IOException exception) {
+		catch (JacksonException exception) {
 			throw new BackendOpsValidationException("Operations reconcile payload is not valid JSON", exception);
 		}
 	}

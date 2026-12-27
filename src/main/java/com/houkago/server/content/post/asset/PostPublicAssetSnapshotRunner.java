@@ -95,9 +95,14 @@ public class PostPublicAssetSnapshotRunner implements ApplicationRunner, ExitCod
 	}
 
 	private void activate(Path assetRoot, String generationId) {
+		int retain = properties.getRetainGenerations();
+		Path previous = retain > 0 ? PostAssetRetention.currentTarget(assetRoot) : null;
 		publisher.activate(assetRoot, generationId);
 		log.info("event=post_public_asset_snapshot phase=ASSET_ACTIVATE_SUCCESS status=SUCCESS generationId={}",
 				generationId);
+		if (previous != null) {
+			PostAssetRetention.afterActivation(assetRoot, generationId, previous, retain);
+		}
 	}
 
 	@Override

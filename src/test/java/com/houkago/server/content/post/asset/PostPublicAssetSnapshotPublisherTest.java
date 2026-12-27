@@ -141,10 +141,50 @@ class PostPublicAssetSnapshotPublisherTest {
 		publisher.activate(third);
 		assertThat(assetRoot.resolve("current/posts/example-post")).doesNotExist();
 
-		PostPublicAssetSnapshot deleted = publisher.stage(postsRoot, assetRoot, List.of(), "commit-d");
-		publisher.activate(deleted);
 		assertThat(assetRoot.resolve("current/posts")).isEmptyDirectory();
-		assertThat(deleted.smokeAssetPath()).isNull();
+		assertThat(third.smokeAssetPath()).isNull();
+	}
+
+	@Test
+	void emptyScanNeverReplacesTheLiveSnapshot() throws IOException {
+		Path postsRoot = postsRoot();
+		Path assetRoot = assetRoot();
+		writePostWithAsset(postsRoot, "blog/example-post/index.md", "live");
+		PreparedPostCandidate published = candidate("example-post", "blog/example-post/index.md",
+				publicMetadata("example-post"), "body");
+		publisher.activate(publisher.stage(postsRoot, assetRoot, List.of(published), "commit-a"));
+
+		assertThatThrownBy(() -> publisher.stage(postsRoot, assetRoot, List.of(), "commit-b"))
+				.isInstanceOf(PostPublicAssetPublicationException.class)
+				.hasMessageContaining("empty post scan");
+		assertThat(assetRoot.resolve("releases/commit-b")).doesNotExist();
+		assertThat(assetRoot.resolve("current/posts/example-post/image.png")).hasContent("live");
+	}
+
+	@Test
+	void parsesMarkdownDestinationsWithoutTreatingExamplesOrArticleLinksAsFiles() throws IOException {
+		Path postsRoot = postsRoot();
+		writePostWithAsset(postsRoot, "blog/example-post/index.md", "image");
+		write(postsRoot.resolve("blog/example-post/assets/image (2)+copy.png"), "second");
+		PreparedPostCandidate published = candidate("example-post", "blog/example-post/index.md",
+				publicMetadata("example-post"), """
+						[internal](/blog/some-post) [section](#details) [external](https://example.org)
+						`![inline](./assets/not-a-file.png)`
+						~~~markdown
+						![fenced](./assets/not-a-file.png)
+						~~~
+						![inline](./assets/image.png?v=2#preview "Title")
+						[download](<./assets/image (2)+copy.png>)
+						[![preview][ref]](/blog)
+
+						[ref]: ./assets/image%20(2)+copy.png?v=2#preview
+						""");
+
+		PostPublicAssetSnapshot snapshot = publisher.stage(postsRoot, assetRoot(), List.of(published), "commit-a");
+
+		assertThat(snapshot.assetCount()).isEqualTo(2);
+		assertPublicationFails(postsRoot, "![ref][cover]\n\n[cover]: ./assets/missing.png?rev=2", "is missing");
+		assertPublicationFails(postsRoot, "[file][doc]\n\n[doc]: ./assets/missing.txt#anchor", "is missing");
 	}
 
 	@Test
@@ -157,6 +197,9 @@ class PostPublicAssetSnapshotPublisherTest {
 		assertPublicationFails(postsRoot, "![secret](../secret.txt)", "must stay within assets/");
 		assertPublicationFails(postsRoot, "![secret](/tmp/secret.txt)", "Absolute post-local asset");
 		assertPublicationFails(postsRoot, "![missing](./assets/missing.png)", "is missing");
+		assertPublicationFails(postsRoot, "![secret](./assets/%2E%2E/secret.txt)", "must stay within assets/");
+		assertPublicationFails(postsRoot, "[file](./assets/inner%2Ffile.txt)", "must stay within assets/");
+		assertPublicationFails(postsRoot, "![secret](./assets/sub/../existing.png)", "must stay within assets/");
 	}
 
 	@Test

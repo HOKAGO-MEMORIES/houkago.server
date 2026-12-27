@@ -13,17 +13,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(controllers = BackendDeployController.class, properties = {
 		"houkago.deploy.webhook.enabled=true",
@@ -61,11 +61,11 @@ class BackendDeployIntegrationTest {
 
 		JsonNode job = objectMapper.readTree(
 				spoolRoot.resolve("incoming").resolve(deliveryId + ".json").toFile());
-		assertThat(job.path("notBefore").asText()).isNotBlank();
-		assertThat(job.path("receivedAt").asText()).isNotBlank();
+		assertThat(job.path("notBefore").asString()).isNotBlank();
+		assertThat(job.path("receivedAt").asString()).isNotBlank();
 		assertThat(Duration.between(
-				Instant.parse(job.path("receivedAt").asText()),
-				Instant.parse(job.path("notBefore").asText())))
+				Instant.parse(job.path("receivedAt").asString()),
+				Instant.parse(job.path("notBefore").asString())))
 				.isEqualTo(Duration.ofSeconds(3));
 		assertThat(output).contains("status=ACCEPTED", deliveryId, REVISION)
 				.doesNotContain(SECRET, "Authorization");

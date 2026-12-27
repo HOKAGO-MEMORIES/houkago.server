@@ -27,6 +27,20 @@ class PostSourceLayoutValidatorTest {
 	}
 
 	@Test
+	void canonicalUnicodeEquivalenceIsAllowedWithoutChangingTheCheckoutPath() {
+		assertThatCode(() -> validator.validate("cs/Cafe\u0301/index.md", metadata("cs", "café", null, null)))
+				.doesNotThrowAnyException();
+	}
+
+	@Test
+	void rejectsOverlongStoredSourcePaths() {
+		assertThatThrownBy(() -> validator.validate(
+				"cs/" + "a".repeat(510) + "/index.md", metadata("cs", "normally-valid", null, null)))
+				.isInstanceOf(InvalidPostSourceLayoutException.class)
+				.hasMessageContaining("source_path_length");
+	}
+
+	@Test
 	void acceptsLegacyEditorialDirectoriesDuringCategoryMigration() {
 		assertThatCode(() -> validator.validate(
 				"blog/hello-world/index.md",

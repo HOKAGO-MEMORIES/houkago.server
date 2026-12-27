@@ -15,8 +15,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 class BackendDeploySpoolTest {
 
@@ -50,11 +50,11 @@ class BackendDeploySpoolTest {
 		assertThat(result.status()).isEqualTo(BackendDeployResult.Status.ACCEPTED);
 		Path jobPath = spoolRoot.resolve("incoming").resolve(DELIVERY_ID + ".json");
 		JsonNode job = objectMapper.readTree(jobPath.toFile());
-		assertThat(job.path("deliveryId").asText()).isEqualTo(DELIVERY_ID);
-		assertThat(job.path("revision").asText()).isEqualTo(REVISION);
-		assertThat(job.path("image").asText()).isEqualTo(IMAGE);
-		assertThat(job.path("receivedAt").asText()).isEqualTo(RECEIVED_AT.toString());
-		assertThat(job.path("notBefore").asText()).isEqualTo(RECEIVED_AT.plusSeconds(7).toString());
+		assertThat(job.path("deliveryId").asString()).isEqualTo(DELIVERY_ID);
+		assertThat(job.path("revision").asString()).isEqualTo(REVISION);
+		assertThat(job.path("image").asString()).isEqualTo(IMAGE);
+		assertThat(job.path("receivedAt").asString()).isEqualTo(RECEIVED_AT.toString());
+		assertThat(job.path("notBefore").asString()).isEqualTo(RECEIVED_AT.plusSeconds(7).toString());
 		assertThat(job.size()).isEqualTo(5);
 		assertThat(Files.getPosixFilePermissions(jobPath)).containsExactlyInAnyOrder(
 				PosixFilePermission.OWNER_READ,

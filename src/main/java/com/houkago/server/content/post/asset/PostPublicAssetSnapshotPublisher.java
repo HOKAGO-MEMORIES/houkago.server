@@ -1,6 +1,7 @@
 package com.houkago.server.content.post.asset;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -16,11 +17,15 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.commonmark.node.AbstractVisitor;
+import org.commonmark.node.Image;
+import org.commonmark.node.Link;
+import org.commonmark.parser.Parser;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
+import org.springframework.web.util.UriUtils;
 
 import com.houkago.server.content.post.preparation.PreparedPostCandidate;
 
@@ -33,7 +38,8 @@ public class PostPublicAssetSnapshotPublisher {
 	private static final String CURRENT_LINK_NAME = "current";
 	private static final String POSTS_DIRECTORY_NAME = "posts";
 	private static final Pattern GENERATION_ID_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
-	private static final Pattern MARKDOWN_LINK_PATTERN = Pattern.compile("!?\\[[^]]*]\\(([^)]+)\\)");
+	private static final Parser MARKDOWN = Parser.builder().build();
+	private static final String LOCAL_ASSET_PREFIX = "./assets/";
 	private static final Pattern URI_SCHEME_PATTERN = Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*:.*");
 
 	public PostPublicAssetSnapshot stage(
@@ -42,6 +48,9 @@ public class PostPublicAssetSnapshotPublisher {
 			List<PreparedPostCandidate> candidates,
 			String generationId) {
 		Objects.requireNonNull(candidates, "candidates are required");
+		if (candidates.isEmpty()) {
+			throw new PostPublicAssetPublicationException("Refusing to stage an empty post scan");
+		}
 		String requiredGenerationId = requireGenerationId(generationId);
 		Path sourceRoot = requireSourceRoot(postsRoot);
 		Path publicationRoot = preparePublicationRoot(assetRoot, sourceRoot);
@@ -226,13 +235,29 @@ public class PostPublicAssetSnapshotPublisher {
 			PreparedPostCandidate candidate,
 			Path postDirectory,
 			Path assetsDirectory) throws IOException {
-		Matcher matcher = MARKDOWN_LINK_PATTERN.matcher(candidate.rawBody());
-		while (matcher.find()) {
-			validateReference(matcher.group(1), postDirectory, assetsDirectory, candidate.sourcePath());
-		}
+		// The parser resolves reference definitions, titles and escapes while skipping code examples.
+		Set<String> references = new HashSet<>();
+		MARKDOWN.parse(candidate.rawBody()).accept(new AbstractVisitor() {
+			@Override
+			public void visit(Image image) {
+				references.add(image.getDestination());
+			}
+
+			@Override
+			public void visit(Link link) {
+				String destination = link.getDestination();
+				if (destination.startsWith(LOCAL_ASSET_PREFIX)) {
+					references.add(destination);
+				}
+				visitChildren(link);
+			}
+		});
 		String thumbnail = candidate.metadata().thumbnail();
 		if (thumbnail != null && !thumbnail.isBlank()) {
-			validateReference(thumbnail, postDirectory, assetsDirectory, candidate.sourcePath());
+			references.add(thumbnail);
+		}
+		for (String reference : references) {
+			validateReference(reference, postDirectory, assetsDirectory, candidate.sourcePath());
 		}
 	}
 
@@ -241,30 +266,46 @@ public class PostPublicAssetSnapshotPublisher {
 			Path postDirectory,
 			Path assetsDirectory,
 			String sourcePath) throws IOException {
-		String reference = rawReference.trim().replaceAll("^<|>$", "");
-		if (reference.isEmpty() || reference.startsWith("#") || URI_SCHEME_PATTERN.matcher(reference).matches()) {
+		String reference = rawReference.trim();
+		if (URI_SCHEME_PATTERN.matcher(reference).matches()) {
 			return;
 		}
-		if (reference.startsWith("/") || Path.of(reference).isAbsolute()) {
+		if (reference.startsWith("/")) {
 			throw new PostPublicAssetPublicationException(
-					"Absolute post-local asset reference is not allowed in " + sourcePath + ": " + reference);
+					"Absolute post-local asset reference is not allowed in " + sourcePath);
+		}
+		if (!reference.startsWith(LOCAL_ASSET_PREFIX)) {
+			throw new PostPublicAssetPublicationException(
+					"Post-local asset reference must stay within assets/ in " + sourcePath);
 		}
 
-		Path resolvedReference = postDirectory.resolve(reference).normalize();
-		if (!resolvedReference.startsWith(assetsDirectory)) {
-			throw new PostPublicAssetPublicationException(
-					"Post-local asset reference must stay within assets/ in " + sourcePath + ": " + reference);
+		String path = reference.substring(LOCAL_ASSET_PREFIX.length()).split("[?#]", 2)[0];
+		Path resolvedReference = assetsDirectory;
+		for (String encoded : path.split("/", -1)) {
+			String segment;
+			try {
+				segment = UriUtils.decode(encoded, StandardCharsets.UTF_8);
+			} catch (IllegalArgumentException exception) {
+				throw new PostPublicAssetPublicationException("Invalid encoded asset path in " + sourcePath, exception);
+			}
+			if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)
+					|| segment.contains("/") || segment.contains("\\")
+					|| segment.chars().anyMatch(Character::isISOControl)) {
+				throw new PostPublicAssetPublicationException(
+						"Post-local asset reference must stay within assets/ in " + sourcePath);
+			}
+			resolvedReference = resolvedReference.resolve(segment);
 		}
 		assertNoSymbolicLink(postDirectory, resolvedReference);
 		if (!Files.isRegularFile(resolvedReference, LinkOption.NOFOLLOW_LINKS)) {
 			throw new PostPublicAssetPublicationException(
-					"Referenced post asset is missing in " + sourcePath + ": " + reference);
+					"Referenced post asset is missing in " + sourcePath + ": " + path);
 		}
 		Path realReference = resolvedReference.toRealPath();
 		Path realAssetsDirectory = assetsDirectory.toRealPath();
 		if (!realReference.startsWith(realAssetsDirectory)) {
 			throw new PostPublicAssetPublicationException(
-					"Referenced post asset escapes assets/ in " + sourcePath + ": " + reference);
+					"Referenced post asset escapes assets/ in " + sourcePath + ": " + path);
 		}
 	}
 
@@ -506,7 +547,7 @@ public class PostPublicAssetSnapshotPublisher {
 		}
 	}
 
-	private static void deleteTree(Path root) throws IOException {
+	static void deleteTree(Path root) throws IOException {
 		if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
 			return;
 		}

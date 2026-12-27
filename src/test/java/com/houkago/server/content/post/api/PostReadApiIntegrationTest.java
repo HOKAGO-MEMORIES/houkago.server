@@ -11,8 +11,9 @@ import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.http.HttpStatus;
@@ -21,8 +22,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import com.houkago.server.content.post.metadata.PostMetadataMapping;
 import com.houkago.server.content.post.policy.PostSourceStatus;
@@ -34,6 +35,7 @@ import com.houkago.server.content.post.readmodel.PostReadModelRepository;
 import com.houkago.server.content.post.readmodel.PostReadModelTestFixture;
 
 @Testcontainers
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
 		"spring.jpa.hibernate.ddl-auto=validate",
 		"spring.flyway.enabled=true",
@@ -82,7 +84,7 @@ class PostReadApiIntegrationTest {
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 		JsonNode root = objectMapper.readTree(response.getBody());
 		assertThat(root.path("content")).hasSize(1);
-		assertThat(root.path("content").get(0).path("slug").asText()).isEqualTo("public-post");
+		assertThat(root.path("content").get(0).path("slug").asString()).isEqualTo("public-post");
 		assertThat(response.getBody()).doesNotContain("draft-post")
 				.doesNotContain("archived-post")
 				.doesNotContain("private-post")
@@ -232,7 +234,7 @@ class PostReadApiIntegrationTest {
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 		JsonNode root = objectMapper.readTree(response.getBody());
 		assertThat(textValues(root.path("content"), "slug")).containsExactly("algorithm-public");
-		assertThat(root.path("content").get(0).path("category").asText()).isEqualTo("algorithm");
+		assertThat(root.path("content").get(0).path("category").asString()).isEqualTo("algorithm");
 		assertThat(root.path("totalElements").asInt()).isEqualTo(1);
 	}
 
@@ -580,6 +582,20 @@ class PostReadApiIntegrationTest {
 	}
 
 	@Test
+	void rejectsOffsetsBeyondTheJpaIntegerRangeAfterSizeNormalization() {
+		assertThat(restTemplate.getForEntity("/api/posts?page=90000000&size=25", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.BAD_REQUEST);
+		assertThat(restTemplate.getForEntity("/api/posts?page=107374183", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.BAD_REQUEST);
+		assertThat(restTemplate.getForEntity("/api/posts?page=42949673&size=51", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.BAD_REQUEST);
+		assertThat(restTemplate.getForEntity("/api/posts?page=42949672&size=51", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.OK);
+		assertThat(restTemplate.getForEntity("/api/posts?page=2147483647&size=1", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.OK);
+	}
+
+	@Test
 	void listCapsRequestedPageSizeAtFifty() throws Exception {
 		for (int index = 0; index < 51; index++) {
 			repository.save(publicPost("max-size-" + index, LocalDate.of(2026, 7, 5), "body " + index));
@@ -627,6 +643,11 @@ class PostReadApiIntegrationTest {
 		assertThat(root.path("totalPages").asInt()).isEqualTo(2);
 		assertThat(root.path("number").asInt()).isZero();
 		assertThat(root.path("size").asInt()).isEqualTo(2);
+		assertThat(root.propertyNames()).contains("first", "last", "empty", "numberOfElements");
+		assertThat(root.path("pageable").propertyNames()).contains(
+				"pageNumber", "pageSize", "sort", "offset", "paged", "unpaged");
+		assertThat(root.path("sort").propertyNames()).contains("empty", "sorted", "unsorted");
+		assertThat(root.path("pageable").path("sort")).isEqualTo(root.path("sort"));
 	}
 
 	@Test
@@ -637,9 +658,9 @@ class PostReadApiIntegrationTest {
 
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 		JsonNode root = objectMapper.readTree(response.getBody());
-		assertThat(root.path("slug").asText()).isEqualTo("detail-post");
-		assertThat(root.path("rawBody").asText()).isEqualTo("## detail raw body");
-		assertThat(root.path("assetBaseUrl").asText())
+		assertThat(root.path("slug").asString()).isEqualTo("detail-post");
+		assertThat(root.path("rawBody").asString()).isEqualTo("## detail raw body");
+		assertThat(root.path("assetBaseUrl").asString())
 				.isEqualTo("https://assets.example.test/assets/posts/detail-post/");
 		assertThat(textValues(root.path("tags"))).containsExactly("java", "spring");
 		assertThat(root.path("platform").isNull()).isTrue();
@@ -659,8 +680,8 @@ class PostReadApiIntegrationTest {
 
 		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 		JsonNode root = objectMapper.readTree(response.getBody());
-		assertThat(root.path("platform").asText()).isEqualTo("boj");
-		assertThat(root.path("problemId").asText()).isEqualTo("2342");
+		assertThat(root.path("platform").asString()).isEqualTo("boj");
+		assertThat(root.path("problemId").asString()).isEqualTo("2342");
 	}
 
 	@Test
@@ -674,12 +695,12 @@ class PostReadApiIntegrationTest {
 		JsonNode oldest = detail("oldest-post");
 
 		assertThat(newest.path("newerPost").isNull()).isTrue();
-		assertThat(newest.path("olderPost").path("slug").asText()).isEqualTo("middle-post");
-		assertThat(middle.path("newerPost").path("slug").asText()).isEqualTo("newest-post");
-		assertThat(middle.path("olderPost").path("slug").asText()).isEqualTo("oldest-post");
-		assertThat(middle.path("newerPost").path("title").asText()).isEqualTo("Post newest-post");
-		assertThat(middle.path("olderPost").path("postDate").asText()).isEqualTo("2026-07-01");
-		assertThat(oldest.path("newerPost").path("slug").asText()).isEqualTo("middle-post");
+		assertThat(newest.path("olderPost").path("slug").asString()).isEqualTo("middle-post");
+		assertThat(middle.path("newerPost").path("slug").asString()).isEqualTo("newest-post");
+		assertThat(middle.path("olderPost").path("slug").asString()).isEqualTo("oldest-post");
+		assertThat(middle.path("newerPost").path("title").asString()).isEqualTo("Post newest-post");
+		assertThat(middle.path("olderPost").path("postDate").asString()).isEqualTo("2026-07-01");
+		assertThat(oldest.path("newerPost").path("slug").asString()).isEqualTo("middle-post");
 		assertThat(oldest.path("olderPost").isNull()).isTrue();
 	}
 
@@ -696,8 +717,8 @@ class PostReadApiIntegrationTest {
 
 		JsonNode middle = detail("same-date-middle-id");
 
-		assertThat(middle.path("newerPost").path("slug").asText()).isEqualTo("same-date-newest-id");
-		assertThat(middle.path("olderPost").path("slug").asText()).isEqualTo("same-date-oldest-id");
+		assertThat(middle.path("newerPost").path("slug").asString()).isEqualTo("same-date-newest-id");
+		assertThat(middle.path("olderPost").path("slug").asString()).isEqualTo("same-date-oldest-id");
 	}
 
 	@Test
@@ -713,7 +734,7 @@ class PostReadApiIntegrationTest {
 
 		JsonNode current = detail("current-post");
 
-		assertThat(current.path("olderPost").path("slug").asText()).isEqualTo("public-older");
+		assertThat(current.path("olderPost").path("slug").asString()).isEqualTo("public-older");
 		assertThat(current.path("newerPost").isNull()).isTrue();
 	}
 
@@ -834,13 +855,13 @@ class PostReadApiIntegrationTest {
 
 	private static List<String> textValues(JsonNode arrayNode, String fieldName) {
 		List<String> values = new ArrayList<>();
-		arrayNode.forEach(node -> values.add(node.path(fieldName).asText()));
+		arrayNode.forEach(node -> values.add(node.path(fieldName).asString()));
 		return values;
 	}
 
 	private static List<String> textValues(JsonNode arrayNode) {
 		List<String> values = new ArrayList<>();
-		arrayNode.forEach(node -> values.add(node.asText()));
+		arrayNode.forEach(node -> values.add(node.asString()));
 		return values;
 	}
 }

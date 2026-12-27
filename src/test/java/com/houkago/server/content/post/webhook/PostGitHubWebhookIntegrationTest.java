@@ -18,17 +18,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(controllers = PostGitHubWebhookController.class, properties = {
 		"houkago.webhook.github.posts.enabled=true",
@@ -72,9 +72,9 @@ class PostGitHubWebhookIntegrationTest {
 
 		Path jobPath = spoolRoot.resolve("incoming").resolve(deliveryId + ".json");
 		JsonNode job = objectMapper.readTree(jobPath.toFile());
-		assertThat(job.path("deliveryId").asText()).isEqualTo(deliveryId);
-		assertThat(job.path("commitSha").asText()).isEqualTo(COMMIT_SHA);
-		assertThat(job.path("receivedAt").asText()).isNotBlank();
+		assertThat(job.path("deliveryId").asString()).isEqualTo(deliveryId);
+		assertThat(job.path("commitSha").asString()).isEqualTo(COMMIT_SHA);
+		assertThat(job.path("receivedAt").asString()).isNotBlank();
 		assertThat(output).contains("status=ACCEPTED", deliveryId, COMMIT_SHA)
 				.doesNotContain(SECRET, "raw-body-sentinel", "X-Hub-Signature-256");
 	}

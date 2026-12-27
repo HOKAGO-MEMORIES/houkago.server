@@ -1,8 +1,8 @@
 package com.houkago.server.content.post.source;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.dataformat.yaml.YAMLMapper;
 
 import com.houkago.server.content.post.metadata.PostMetadataInput;
 
@@ -36,7 +36,7 @@ public class PostMarkdownParser {
 						+ ": frontmatter did not produce metadata");
 			}
 			return metadataInput;
-		} catch (JsonProcessingException exception) {
+		} catch (JacksonException exception) {
 			throw new PostParseException("Failed to parse post frontmatter for " + sourcePath
 					+ ": invalid YAML frontmatter", exception);
 		}

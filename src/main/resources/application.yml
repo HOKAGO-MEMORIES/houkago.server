@@ -40,6 +40,7 @@ houkago:
       asset-root: ${HOUKAGO_ASSET_PUBLICATION_ASSET_ROOT:}
       generation-id: ${HOUKAGO_ASSET_PUBLICATION_GENERATION_ID:}
       action: ${HOUKAGO_ASSET_PUBLICATION_ACTION:publish}
+      retain-generations: ${HOUKAGO_ASSET_PUBLICATION_RETAIN_GENERATIONS:0}
   webhook:
     github:
       posts:

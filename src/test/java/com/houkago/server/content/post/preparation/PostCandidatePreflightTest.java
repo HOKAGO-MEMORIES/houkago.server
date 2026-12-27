@@ -53,6 +53,25 @@ class PostCandidatePreflightTest {
 	}
 
 	@Test
+	void rejectsEmptyScans() {
+		assertThatThrownBy(() -> preflight.prepareAll(List.of()))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Empty post scan");
+	}
+
+	@Test
+	void duplicateSlugIgnoresCaseAndCanonicalUnicodeDifferences() {
+		ParsedPostCandidate first = candidate("CAFÉ", "cs/CAFÉ/index.md");
+		ParsedPostCandidate second = candidate("cafe\u0301", "development/cafe\u0301/index.md");
+		when(preparer.prepare(first)).thenReturn(prepared(first.metadataInput().slug(), first.sourcePath()));
+		when(preparer.prepare(second)).thenReturn(prepared(second.metadataInput().slug(), second.sourcePath()));
+
+		assertThatThrownBy(() -> preflight.prepareAll(List.of(first, second)))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("slug");
+	}
+
+	@Test
 	void duplicateSourcePathIsRejected() {
 		ParsedPostCandidate first = candidate("first", "blog/shared/index.md");
 		ParsedPostCandidate second = candidate("second", "blog/other/index.md");

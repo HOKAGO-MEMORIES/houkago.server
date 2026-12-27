@@ -45,6 +45,9 @@ public class PostReadController {
 		if (tag.isPresent() && tag.get().isBlank()) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "tag must not be blank");
 		}
+		if (!PostReadService.isPageOffsetSupported(page, size)) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "page offset exceeds the supported range");
+		}
 		String searchQuery = normalizeSearchQuery(q);
 		return postReadService.findPublicPosts(page, size, featured, category, tag.orElse(null), searchQuery)
 				.map(PostReadController::toListItemResponse);

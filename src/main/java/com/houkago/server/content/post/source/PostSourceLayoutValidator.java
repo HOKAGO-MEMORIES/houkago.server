@@ -1,5 +1,6 @@
 package com.houkago.server.content.post.source;
 
+import java.text.Normalizer;
 import java.util.Objects;
 
 import org.springframework.stereotype.Component;
@@ -19,6 +20,9 @@ public class PostSourceLayoutValidator {
 		Objects.requireNonNull(sourcePath, "sourcePath is required");
 		Objects.requireNonNull(metadata, "metadata is required");
 
+		if (sourcePath.codePointCount(0, sourcePath.length()) > 512) {
+			throw invalid(sourcePath, "source_path_length", "too long", "at most 512 characters");
+		}
 		String[] segments = sourcePath.split("/", -1);
 		if (segments.length == 0 || !sourceCategoryMatches(segments[0], metadata.category())) {
 			throw invalid(
@@ -107,7 +111,8 @@ public class PostSourceLayoutValidator {
 	}
 
 	private static boolean sameValue(String left, String right) {
-		return left != null && right != null && left.equalsIgnoreCase(right);
+		return left != null && right != null && Normalizer.normalize(left, Normalizer.Form.NFC)
+				.equalsIgnoreCase(Normalizer.normalize(right, Normalizer.Form.NFC));
 	}
 
 	private static boolean sourceCategoryMatches(String sourceCategory, String metadataCategory) {

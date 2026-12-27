@@ -2,7 +2,7 @@ package com.houkago.server.content.post.readmodel;
 
 import java.util.Arrays;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 public final class PostReadModelTestFixture {
 

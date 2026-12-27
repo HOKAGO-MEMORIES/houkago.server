@@ -17,8 +17,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 public class BackendDeploySpool {
 
@@ -118,7 +118,7 @@ public class BackendDeploySpool {
 		try {
 			return objectMapper.writeValueAsBytes(job);
 		}
-		catch (JsonProcessingException exception) {
+		catch (JacksonException exception) {
 			throw new BackendDeploySpoolException("Deployment job could not be serialized", exception);
 		}
 	}

@@ -129,6 +129,10 @@ public class PostReadService {
 		return new PostReadNavigationItem(post.slug(), post.title(), post.postDate());
 	}
 
+	public static boolean isPageOffsetSupported(Integer page, Integer size) {
+		return (long) normalizePage(page) * normalizeSize(size) <= Integer.MAX_VALUE;
+	}
+
 	private static int normalizePage(Integer page) {
 		if (page == null || page < 0) {
 			return DEFAULT_PAGE;

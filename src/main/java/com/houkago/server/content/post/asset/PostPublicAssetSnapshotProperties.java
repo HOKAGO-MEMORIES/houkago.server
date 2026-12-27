@@ -9,6 +9,18 @@ public class PostPublicAssetSnapshotProperties {
 	private String assetRoot;
 	private String generationId;
 	private String action = "publish";
+	private int retainGenerations;
+
+	public int getRetainGenerations() {
+		return retainGenerations;
+	}
+
+	public void setRetainGenerations(int retainGenerations) {
+		if (retainGenerations < 0 || retainGenerations == 1) {
+			throw new IllegalArgumentException("retain-generations must be zero or at least two");
+		}
+		this.retainGenerations = retainGenerations;
+	}
 
 	public String getPostsRoot() {
 		return postsRoot;

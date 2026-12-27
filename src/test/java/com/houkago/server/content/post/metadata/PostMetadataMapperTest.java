@@ -9,6 +9,8 @@ import java.util.Arrays;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.houkago.server.content.post.policy.PostSourceStatus;
 import com.houkago.server.content.post.policy.PostSyncStatus;
@@ -49,6 +51,53 @@ class PostMetadataMapperTest {
 				.isInstanceOf(InvalidPostMetadataException.class)
 				.hasMessageContaining("slug")
 				.hasMessageContaining("blank");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {".", "..", "CS", "Development", "algorithm", "project", "BlOg",
+			" x", "a b", "a/b", "a?b", "a#b", "%20", "a\\b", "emoji📗"})
+	void rejectsInvalidOrReservedRouteSegments(String slug) {
+		assertThatThrownBy(() -> mapper.map(validInputBuilder().slug(slug).build()))
+				.isInstanceOf(InvalidPostMetadataException.class)
+				.hasMessageContaining("slug");
+	}
+
+	@Test
+	void normalizesUnicodeSlugsAndCountsCodePointsRatherThanUtf16Units() {
+		assertThat(mapper.map(validInputBuilder().slug("cafe\u0301-한글_1.2").build()).slug())
+				.isEqualTo("café-한글_1.2");
+		String supplementaryLetter = "𐐀";
+		String maximumSlug = supplementaryLetter.repeat(200);
+		assertThat(mapper.map(validInputBuilder().slug(maximumSlug).build()).slug()).isEqualTo(maximumSlug);
+		assertInvalidField(validInputBuilder().slug(maximumSlug + "x"), "slug");
+	}
+
+	@Test
+	void checksStoredColumnLimitsBeforeTheWritePhase() {
+		assertInvalidField(validInputBuilder().title("x".repeat(256)), "title");
+		assertInvalidField(validInputBuilder().thumbnail("x".repeat(513)), "thumbnail");
+		assertInvalidField(validInputBuilder().series("x".repeat(256)), "series");
+		assertInvalidField(validInputBuilder().platform("x".repeat(65)), "platform");
+		assertInvalidField(validInputBuilder().problemId("x".repeat(129)), "problemId");
+		assertInvalidField(validInputBuilder().date("0999-12-31"), "date");
+		assertInvalidField(validInputBuilder().updated("+10000-01-01"), "updated");
+		assertInvalidField(validInputBuilder().description("한".repeat(21_846)), "description");
+		assertInvalidField(validInputBuilder().tags(List.of("\"".repeat(32_766))), "tags");
+		assertInvalidField(validInputBuilder().tags(List.of("   ")), "tags");
+		assertInvalidField(validInputBuilder().tags(Arrays.asList("valid", null)), "tags");
+
+		PostMetadataMapping maximum = mapper.map(validInputBuilder()
+				.title("📗".repeat(255)).thumbnail("a".repeat(512)).series("s".repeat(255))
+				.platform("p".repeat(64)).problemId("i".repeat(128))
+				.description("한".repeat(21_845)).tags(List.of("a".repeat(65_531)))
+				.date("1000-01-01").updated("9999-12-31").build());
+		assertThat(maximum.date()).isEqualTo(LocalDate.of(1000, 1, 1));
+	}
+
+	private void assertInvalidField(TestInputBuilder input, String field) {
+		assertThatThrownBy(() -> mapper.map(input.build()))
+				.isInstanceOf(InvalidPostMetadataException.class)
+				.hasMessageContaining(field);
 	}
 
 	@Test

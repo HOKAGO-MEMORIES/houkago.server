@@ -13,7 +13,7 @@ That legacy setup is not the current MVP baseline.
 - The database is not a canonical content store.
 - The database will be used as an index/cache/read model for serving post data.
 - The MVP supports manual full resync from a local `houkago.posts` checkout.
-- The implementation baseline is Spring Boot 3.x, Java 21, Gradle, MySQL, Flyway, and Actuator.
+- The implementation baseline is Spring Boot 4.1.4, Jackson 3, Java 21, Gradle, MySQL, Flyway, and Actuator.
 - Production-like runtime will use Docker Compose, Nginx, the Spring Boot app, and MySQL.
 - Production application releases use immutable GHCR ARM64 image digests. Backend CI runs for every
   change, while automatic image publication and app deployment are limited to classified APP_ONLY changes.
@@ -75,10 +75,11 @@ The production Compose file exposes this mode through an opt-in service that is 
 normal `up` command:
 
 ```bash
-docker compose \
+env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+  -u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose --project-name server \
   --env-file /opt/houkago/env/server.env \
   --env-file /opt/houkago/env/backend-release.env \
-  -f compose.prod.yml \
+  -f /opt/houkago/runtime/compose.prod.yml \
   --profile sync \
   run --rm sync
 ```
@@ -94,11 +95,12 @@ service do not mount the public asset root. Set the generation to the verified p
 each run:
 
 ```bash
-HOUKAGO_ASSET_PUBLICATION_GENERATION_ID=<posts-commit-sha> \
-docker compose \
+HOUKAGO_ASSET_PUBLICATION_GENERATION_ID="${POSTS_REVISION:?}" \
+env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+  -u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose --project-name server \
   --env-file /opt/houkago/env/server.env \
   --env-file /opt/houkago/env/backend-release.env \
-  -f compose.prod.yml \
+  -f /opt/houkago/runtime/compose.prod.yml \
   --profile asset-sync \
   run --rm \
   asset-sync
@@ -111,18 +113,20 @@ Content Worker can keep activation after a successful database sync. Stage never
 activate only accepts an already validated release for the exact generation. Neither action calls
 frontend revalidation by itself.
 
-The repository Worker now uses the exact posts commit SHA as the generation and runs stage, one-shot
-database sync, activation, API/asset smoke, and frontend revalidation in that order. Installing and
-activating this Worker contract in Production remains the Phase 1B-2B rollout step.
+The Content Worker stages the exact posts revision, runs database sync, activates the snapshot,
+checks the API and assets, and requests frontend revalidation. Verify the deployed worker and
+image before relying on the behavior described here.
 
-Before any row is written, all loaded candidates pass metadata mapping, checksum calculation, and
-duplicate slug/source-path validation. Upserts and retirement still use separate transactions, so
-a later database conflict or write failure can leave a partially applied run. Atomic import or a
-run-level transaction remains deferred.
+An empty source scan fails before staging or writing rows. A nonempty all-private checkout can
+publish an empty public view. Preflight checks schema limits, slug and source-path collisions,
+metadata and layout. The DB transaction covers every upsert and missing-row retirement. A write
+failure rolls them all back. Filesystem activation is a separate step. If it fails after the DB
+commit, verify the active target and retry the same revision.
 
-This execution path is implemented and locally testable. OCI deployment and manual one-shot smoke
-verification are the next operational step; the production app startup-sync setting should remain
-unchanged until that verification succeeds.
+Production Compose sets `HOUKAGO_ASSET_PUBLICATION_RETAIN_GENERATIONS` to 5 by default. On a new
+activation, keep the current and actual previous snapshots, the newest remaining generations
+up to the configured count, and all snapshots less than seven days old. Set 0 to disable cleanup.
+Manual execution outside Compose defaults to 0. Use at least 2 when enabling cleanup.
 
 ## Public Read API MVP
 
@@ -138,7 +142,9 @@ one public post detail with `rawBody`, `assetBaseUrl`, nullable canonical `platf
 nullable minimal `newerPost`/`olderPost` navigation. Adjacent posts use the same global public
 `postDate DESC, id DESC` order and projection queries that do not select another body.
 
-Deleted rows are excluded from public list/detail APIs.
+Deleted rows are excluded from public list/detail APIs. An effective page offset above 2,147,483,647
+returns HTTP 400. Slugs are NFC path segments of 1–200 Unicode letters, marks, numbers, dots, hyphens
+or underscores. Category names, legacy aliases, `.` and `..` are reserved. Encode each segment once.
 
 ## Local Docker Smoke Test
 
@@ -189,8 +195,7 @@ docker compose --env-file .env -f compose.dev.yml down
 ## OCI Backend Smoke Test
 
 The OCI smoke setup verifies the backend app and MySQL on the single VM. Host Nginx is managed
-outside this Compose stack; HTTPS, frontend integration, scheduler, and webhook automation remain
-separate phases.
+outside this Compose stack. Check the HTTPS ingress and webhook workers independently.
 
 Prerequisites on the OCI host:
 
@@ -201,17 +206,12 @@ Prerequisites on the OCI host:
 - `/opt/houkago/env/backend-release.env` identifies the current immutable Backend release and is
   root-owned outside the repository.
 
-The production smoke compose file is:
+The managed runtime descriptor is `/opt/houkago/runtime/compose.prod.yml`.
+
+For initial setup only, create a server-only env file from the example. Preserve any existing configuration.
 
 ```bash
-compose.prod.yml
-```
-
-Create the server-only env file from the example and replace placeholders on the server:
-
-```bash
-cp .env.prod.example /opt/houkago/env/server.env
-chmod 600 /opt/houkago/env/server.env
+test -e /opt/houkago/env/server.env || install -m 0600 .env.prod.example /opt/houkago/env/server.env
 ```
 
 Create the secret-free release file from `ops/backend-deploy/backend-release.env.example` and set
@@ -225,15 +225,16 @@ git -C /opt/houkago/posts status --short --branch
 git -C /opt/houkago/posts rev-parse HEAD
 ```
 
-Use that commit hash as `HOUKAGO_RESYNC_COMMIT_HASH`.
+Use the verified commit hash for `HOUKAGO_RESYNC_COMMIT_HASH` and `POSTS_REVISION` in manual runs.
 
-Run the backend smoke stack from `/opt/houkago/server`:
+The following command starts the stack during initial provisioning. It can recreate containers and requires a separate rollout plan on a live host.
 
 ```bash
-env -u HOUKAGO_SERVER_IMAGE docker compose \
+env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+  -u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose --project-name server \
   --env-file /opt/houkago/env/server.env \
   --env-file /opt/houkago/env/backend-release.env \
-  -f compose.prod.yml \
+  -f /opt/houkago/runtime/compose.prod.yml \
   up -d
 ```
 
@@ -242,33 +243,35 @@ Security boundary for this smoke stack:
 - MySQL is not published to the host.
 - Spring Boot is bound to `127.0.0.1:8080` only.
 - `/opt/houkago/posts` is mounted read-only at `/workspace/houkago.posts`.
-- Nginx is a host service outside this Compose stack, and HTTPS remains deferred.
+- Host Nginx terminates HTTPS and redirects HTTP to HTTPS.
 
 The `127.0.0.1:8080` binding is intentional network hardening. The app should not be reachable
-directly from the public internet; host Nginx is the public HTTP ingress on port 80.
+directly from the public internet. Host Nginx handles public ingress on ports 80 and 443.
 
 Useful smoke checks:
 
 ```bash
-env -u HOUKAGO_SERVER_IMAGE docker compose \
+env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+  -u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose --project-name server \
   --env-file /opt/houkago/env/server.env \
   --env-file /opt/houkago/env/backend-release.env \
-  -f compose.prod.yml \
+  -f /opt/houkago/runtime/compose.prod.yml \
   ps
-env -u HOUKAGO_SERVER_IMAGE docker compose \
+env -u HOUKAGO_SERVER_IMAGE -u HOUKAGO_SERVER_REVISION \
+  -u HOUKAGO_DEPLOY_SPOOL_ROOT -u HOUKAGO_OPS_SPOOL_ROOT docker compose --project-name server \
   --env-file /opt/houkago/env/server.env \
   --env-file /opt/houkago/env/backend-release.env \
-  -f compose.prod.yml \
+  -f /opt/houkago/runtime/compose.prod.yml \
   logs --tail=100 app
 curl -sS http://127.0.0.1:8080/actuator/health
 curl -sS "http://127.0.0.1:8080/api/posts?size=3"
 sudo ss -tulpn
 ```
 
-The app logs should show Flyway migration and the manual resync summary. The list API should not
+Check the app logs for Flyway startup and the one-shot logs for the resync summary. The list API should not
 return `rawBody`; detail responses for public posts include `rawBody`.
 
-Latest OCI smoke result:
+Historical OCI smoke result
 
 ```text
 candidateCount=265
@@ -325,7 +328,7 @@ list/detail API, HTTP redirect, certificate connection, and Certbot renewal sche
 manual service restarts. Spring Boot remains loopback-only and MySQL remains unpublished to the host.
 
 The reboot-required package was `apparmor`; the kernel remained `6.17.0-1018-oracle` before and
-after reboot. HSTS, frontend/CORS integration, and remaining security updates are deferred.
+after reboot. The versioned TLS snippet now configures one-day HSTS and nosniff. Verify live headers after rollout.
 
 The OCI host does not build the Backend image. It pulls the exact GHCR digest recorded in the
 release file.
@@ -345,13 +348,24 @@ shared `/opt/houkago/locks/backend-maintenance.lock`, verifies the ARM64 image l
 checks the Flyway migration gate, and recreates only `app`. Content sync uses its own domain lock
 followed by the same maintenance lock. Both lock waits are bounded.
 
-Worker operations:
+Both release workers use private work directories under their state roots. They clear host spool
+overrides before invoking Compose. The container Ops spool must be nested under the deployment
+spool, with read-only processing, succeeded and failed mounts for both queues. The target classifier
+runs as the non-root Git user without supplementary groups. Confirm Linux `setpriv` is available.
+A deployment transition records the old and target releases before replacement. On restart the
+worker reconciles the running image and MySQL identity before finalizing or restoring the release.
+An unresolved marker defers content and Ops jobs. Preserve the journal and marker until recovery.
+
+A 202 acknowledges enqueueing. A 200 on retry signals a duplicate. Check the terminal worker state
+for either response. The detail check uses the first public post and skips detail for an empty list.
+
+### Worker operations
 
 ```bash
 sudo houkago-backend-deploy-worker status
-sudo houkago-backend-deploy-worker retry <delivery-id>
+sudo houkago-backend-deploy-worker retry "$DELIVERY_ID"
 sudo houkago-backend-deploy-worker rollback
-sudo houkago-backend-deploy-worker dry-run <job-file>
+sudo houkago-backend-deploy-worker dry-run "$JOB_FILE"
 ```
 
 `rollback` restores the previous successful application image only. It never rolls back database
@@ -391,11 +405,16 @@ queues, and unchanged app/MySQL container IDs and restart counts.
 ## Verification
 
 ```bash
-python3 -m unittest ops/ci/test_classify_backend_changes.py -v
-./gradlew test
-./gradlew bootJar
+python3 -B -m unittest discover -s ops/ci -v
+python3 -B ops/ops-reconcile/test_houkago_ops_reconcile_worker.py
+./gradlew test bootJar
+bash ops/ci/test-runtime-config.sh
+# Linux runners with systemd-analyze
+bash ops/ci/test-worker-units.sh
 ```
 
+Set `HOUKAGO_POSTS_COMPATIBILITY_ROOT` to an absolute local checkout path to include real source
+compatibility tests. The runtime configuration checks use disposable MySQL and Nginx containers.
 The current tests validate the application context and health endpoints. MySQL Testcontainers-based
 integration tests validate Flyway migration and repository behavior for the post read model.
 

@@ -3,6 +3,7 @@ package com.houkago.server.content.post.source;
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -15,11 +16,6 @@ public class PostSourceScanner {
 
 	private static final String POST_ENTRY_FILE_NAME = "index.md";
 	private static final Set<String> SKIPPED_DIRECTORY_NAMES = Set.of(
-			".git",
-			".obsidian",
-			".trash",
-			".cache",
-			".next",
 			"node_modules",
 			"dist",
 			"build",
@@ -33,7 +29,7 @@ public class PostSourceScanner {
 			Files.walkFileTree(root, new SimpleFileVisitor<>() {
 				@Override
 				public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
-					if (!directory.equals(root) && shouldSkipDirectory(directory)) {
+					if (!directory.equals(root) && shouldSkipDirectory(root, directory)) {
 						return FileVisitResult.SKIP_SUBTREE;
 					}
 					return FileVisitResult.CONTINUE;
@@ -70,10 +66,25 @@ public class PostSourceScanner {
 		return postsRoot.toAbsolutePath().normalize();
 	}
 
-	private static boolean shouldSkipDirectory(Path directory) {
-		String directoryName = directory.getFileName().toString();
-		return SKIPPED_DIRECTORY_NAMES.contains(directoryName)
-				|| (directoryName.startsWith(".") && !directoryName.equals("."));
+	private static boolean shouldSkipDirectory(Path root, Path directory) {
+		String name = directory.getFileName().toString();
+		if (name.startsWith(".")) {
+			return true;
+		}
+		if (!SKIPPED_DIRECTORY_NAMES.contains(name)) {
+			return false;
+		}
+
+		// A valid slug (for example cs/build) can also be a generated-directory name.
+		// Never scan a post's own assets subtree or generated directories at the root.
+		Path relative = root.relativize(directory);
+		boolean algorithm = "algorithm".equalsIgnoreCase(relative.getName(0).toString());
+		if (algorithm && relative.getNameCount() == 2) {
+			return false;
+		}
+		int postDirectoryDepth = algorithm ? 3 : 2;
+		return relative.getNameCount() != postDirectoryDepth
+				|| !Files.isRegularFile(directory.resolve(POST_ENTRY_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
 	}
 
 	private static boolean isPostEntryFile(Path file) {

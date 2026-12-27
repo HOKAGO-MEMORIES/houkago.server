@@ -19,10 +19,17 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
-import com.houkago.server.content.post.readmodel.PostReadModel;
+import com.houkago.server.content.post.metadata.PostMetadataInput;
+import com.houkago.server.content.post.metadata.PostMetadataMapping;
+import com.houkago.server.content.post.policy.PostSourceStatus;
+import com.houkago.server.content.post.policy.PostSyncStatus;
+import com.houkago.server.content.post.policy.PostVisibility;
 import com.houkago.server.content.post.preparation.PostCandidatePreflight;
+import com.houkago.server.content.post.preparation.PostCandidatePreparer;
 import com.houkago.server.content.post.preparation.PreparedPostCandidate;
+import com.houkago.server.content.post.readmodel.PostReadModel;
 import com.houkago.server.content.post.readmodel.PostReadModelRetirementService;
 import com.houkago.server.content.post.readmodel.PostReadModelUpsertConflictException;
 import com.houkago.server.content.post.readmodel.PostReadModelUpsertResult;
@@ -31,11 +38,6 @@ import com.houkago.server.content.post.readmodel.PostReadModelUpsertStatus;
 import com.houkago.server.content.post.source.ParsedPostCandidate;
 import com.houkago.server.content.post.source.PostSourceCandidateLoader;
 import com.houkago.server.content.post.source.PostSourceScanException;
-import com.houkago.server.content.post.metadata.PostMetadataInput;
-import com.houkago.server.content.post.metadata.PostMetadataMapping;
-import com.houkago.server.content.post.policy.PostSourceStatus;
-import com.houkago.server.content.post.policy.PostSyncStatus;
-import com.houkago.server.content.post.policy.PostVisibility;
 
 class PostFullResyncServiceTest {
 
@@ -43,6 +45,7 @@ class PostFullResyncServiceTest {
 	private static final String COMMIT_HASH = "commit-a";
 	private static final Instant SYNCED_AT = Instant.parse("2026-07-04T00:00:00Z");
 
+	private long nextId;
 	private final PostSourceCandidateLoader candidateLoader = mock(PostSourceCandidateLoader.class);
 	private final PostCandidatePreflight candidatePreflight = mock(PostCandidatePreflight.class);
 	private final PostReadModelUpsertService upsertService = mock(PostReadModelUpsertService.class);
@@ -51,7 +54,8 @@ class PostFullResyncServiceTest {
 			candidateLoader,
 			candidatePreflight,
 			upsertService,
-			retirementService);
+			retirementService,
+			TransactionOperations.withoutTransaction());
 
 	@Test
 	void upsertsCandidatesSequentially() {
@@ -114,21 +118,25 @@ class PostFullResyncServiceTest {
 	}
 
 	@Test
-	void emptyCandidateListReturnsZeroSummary() {
+	void emptyScanFailsBeforeAnyDatabaseWrite() {
 		when(candidateLoader.load(POSTS_ROOT)).thenReturn(List.of());
-		when(candidatePreflight.prepareAll(List.of())).thenReturn(List.of());
+		PostFullResyncService realPreflight = new PostFullResyncService(candidateLoader,
+				new PostCandidatePreflight(mock(PostCandidatePreparer.class)),
+				upsertService, retirementService, TransactionOperations.withoutTransaction());
 
-		PostFullResyncResult result = service.resync(POSTS_ROOT, COMMIT_HASH, SYNCED_AT);
-
-		assertThat(result.candidateCount()).isZero();
-		assertThat(result.createdCount()).isZero();
-		assertThat(result.updatedCount()).isZero();
-		assertThat(result.touchedCount()).isZero();
-		assertThat(result.totalUpsertedCount()).isZero();
-		assertThat(result.deletedCount()).isZero();
-		assertThat(result.commitHash()).isEqualTo(COMMIT_HASH);
-		assertThat(result.syncedAt()).isEqualTo(SYNCED_AT);
+		assertThatThrownBy(() -> realPreflight.resync(POSTS_ROOT, COMMIT_HASH, SYNCED_AT))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Empty post scan");
+		verify(upsertService, never()).upsertPreparedCandidate(any(), any(), any());
 		verify(retirementService, never()).retireMissingSources(any(), any(), any());
+	}
+
+	@Test
+	void rejectsLongCommitIdentifierBeforeScanning() {
+		assertThatThrownBy(() -> service.resync(POSTS_ROOT, "a".repeat(65), SYNCED_AT))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("commitHash");
+		verify(candidateLoader, never()).load(any());
 	}
 
 	@Test
@@ -140,7 +148,7 @@ class PostFullResyncServiceTest {
 		List<PreparedPostCandidate> prepared = stubPreflight(candidates);
 		when(candidateLoader.load(POSTS_ROOT)).thenReturn(candidates);
 		when(upsertService.upsertPreparedCandidate(any(), any(), any()))
-				.thenReturn(result(PostReadModelUpsertStatus.UPDATED));
+				.thenAnswer(invocation -> result(PostReadModelUpsertStatus.UPDATED));
 		when(retirementService.retireMissingSources(any(), any(), any())).thenReturn(0);
 
 		service.resync(POSTS_ROOT, COMMIT_HASH, SYNCED_AT);
@@ -217,7 +225,7 @@ class PostFullResyncServiceTest {
 	}
 
 	@Test
-	void serviceDoesNotDeclareLargeTransaction() throws NoSuchMethodException {
+	void scanAndPreflightStayOutsideTheWriteTransaction() throws NoSuchMethodException {
 		Method resyncMethod = PostFullResyncService.class.getDeclaredMethod(
 				"resync",
 				Path.class,
@@ -248,8 +256,14 @@ class PostFullResyncServiceTest {
 				"body");
 	}
 
-	private static PostReadModelUpsertResult result(PostReadModelUpsertStatus status) {
-		return new PostReadModelUpsertResult(mock(PostReadModel.class), status);
+	private PostReadModelUpsertResult result(PostReadModelUpsertStatus status) {
+		long id = ++nextId;
+		return new PostReadModelUpsertResult(new PostReadModel() {
+			@Override
+			public Long getId() {
+				return id;
+			}
+		}, status);
 	}
 
 	private List<PreparedPostCandidate> stubPreflight(List<ParsedPostCandidate> candidates) {

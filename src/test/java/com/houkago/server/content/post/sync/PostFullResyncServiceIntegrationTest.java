@@ -13,22 +13,27 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 
+import com.houkago.server.content.post.metadata.InvalidPostMetadataException;
 import com.houkago.server.content.post.policy.PostSourceStatus;
 import com.houkago.server.content.post.policy.PostSyncStatus;
 import com.houkago.server.content.post.policy.PostVisibility;
 import com.houkago.server.content.post.readmodel.PostReadModelRepository;
+import com.houkago.server.content.post.readmodel.PostReadModelUpsertConflictException;
 import com.houkago.server.content.post.source.InvalidPostSourceLayoutException;
 
 @Testcontainers
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
 		"spring.jpa.hibernate.ddl-auto=validate",
 		"spring.flyway.enabled=true",
@@ -52,6 +57,9 @@ class PostFullResyncServiceIntegrationTest {
 	private PostReadModelRepository repository;
 
 	@Autowired
+	private JdbcTemplate jdbc;
+
+	@Autowired
 	private TestRestTemplate restTemplate;
 
 	@TempDir
@@ -60,6 +68,88 @@ class PostFullResyncServiceIntegrationTest {
 	@BeforeEach
 	void setUp() {
 		repository.deleteAll();
+	}
+
+	@Test
+	void emptyScanPreservesTheLastValidRevisionUntilAnExplicitUnpublish() throws IOException {
+		Path live = writePost("blog/live/index.md", "live", "Still public.");
+		resyncService.resync(postsRoot, "initial", FIRST_SYNCED_AT);
+		Files.delete(live);
+
+		assertThatThrownBy(() -> resyncService.resync(postsRoot, "empty", SECOND_SYNCED_AT))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("Empty post scan");
+		assertThat(repository.findBySlug("live").orElseThrow().getCommitHash()).isEqualTo("initial");
+
+		Files.writeString(live, markdown("live", "Now private.").replace("status: published", "status: draft"));
+		resyncService.resync(postsRoot, "unpublished", THIRD_SYNCED_AT);
+		assertThat(restTemplate.getForEntity("/api/posts/live", String.class).getStatusCode())
+				.isEqualTo(HttpStatus.NOT_FOUND);
+	}
+
+	@Test
+	void schemaViolationInLastCandidateIsRejectedBeforeAnyWrite() throws IOException {
+		writePost("blog/a-valid/index.md", "a-valid", "First.");
+		Path last = writePost("blog/z-long/index.md", "z-long", "Last.");
+		Files.writeString(last, markdown("z-long", "Last.").replace("Post z-long", "x".repeat(256)));
+
+		assertThatThrownBy(() -> resyncService.resync(postsRoot, "bad-metadata", FIRST_SYNCED_AT))
+				.isInstanceOf(InvalidPostMetadataException.class)
+				.hasMessageContaining("title");
+		assertThat(repository.count()).isZero();
+	}
+
+	@Test
+	void databaseCollationCollisionRollsBackEarlierWritesAndAllowsRetry() throws IOException {
+		writePost("blog/a-first/index.md", "a-first", "Before.");
+		resyncService.resync(postsRoot, "initial", FIRST_SYNCED_AT);
+		writePost("blog/a-first/index.md", "a-first", "After.");
+		writePost("blog/cafe/index.md", "cafe", "First spelling.");
+		Path conflicting = writePost("blog/café/index.md", "café", "Second spelling.");
+
+		assertThatThrownBy(() -> resyncService.resync(postsRoot, "collision", SECOND_SYNCED_AT))
+				.isInstanceOf(PostReadModelUpsertConflictException.class)
+				.hasMessageContaining("same database row");
+		assertThat(repository.count()).isOne();
+		assertThat(repository.findBySlug("a-first").orElseThrow().getRawBody()).isEqualTo("Before.");
+
+		Files.delete(conflicting);
+		PostFullResyncResult retry = resyncService.resync(postsRoot, "fixed", THIRD_SYNCED_AT);
+		assertThat(retry.createdCount()).isOne();
+		assertThat(retry.updatedCount()).isOne();
+		assertThat(repository.findBySlug("a-first").orElseThrow().getRawBody()).isEqualTo("After.");
+	}
+
+	@Test
+	void databaseFailureDuringRetirementRollsBackUpdatesAndInsertsAndRetryConverges() throws IOException {
+		Path retired = writePost("blog/retired/index.md", "retired", "Old public post.");
+		writePost("blog/changed/index.md", "changed", "Before.");
+		resyncService.resync(postsRoot, "initial", FIRST_SYNCED_AT);
+		Files.delete(retired);
+		writePost("blog/changed/index.md", "changed", "After.");
+		writePost("blog/added/index.md", "added", "New.");
+
+		// A real MySQL constraint failure occurs at flush after all upserts were executed.
+		jdbc.execute("ALTER TABLE post_read_models ADD CONSTRAINT test_retirement CHECK (sync_status <> 'deleted')");
+		try {
+			assertThatThrownBy(() -> resyncService.resync(postsRoot, "retry", SECOND_SYNCED_AT))
+					.hasStackTraceContaining("test_retirement");
+		} finally {
+			jdbc.execute("ALTER TABLE post_read_models DROP CHECK test_retirement");
+		}
+
+		assertThat(repository.findBySlug("added")).isEmpty();
+		assertThat(repository.findBySlug("changed").orElseThrow().getRawBody()).isEqualTo("Before.");
+		assertThat(repository.findBySlug("retired").orElseThrow().getVisibility()).isEqualTo(PostVisibility.PUBLIC);
+		assertThat(repository.findAll()).allMatch(post -> post.getCommitHash().equals("initial"));
+
+		PostFullResyncResult retry = resyncService.resync(postsRoot, "retry", THIRD_SYNCED_AT);
+		assertThat(retry.createdCount()).isOne();
+		assertThat(retry.updatedCount()).isOne();
+		assertThat(retry.deletedCount()).isOne();
+		assertThat(repository.findBySlug("changed").orElseThrow().getRawBody()).isEqualTo("After.");
+		assertThat(repository.findBySlug("retired").orElseThrow().getVisibility()).isEqualTo(PostVisibility.PRIVATE);
+		assertThat(repository.findAll()).allMatch(post -> post.getCommitHash().equals("retry"));
 	}
 
 	@Test

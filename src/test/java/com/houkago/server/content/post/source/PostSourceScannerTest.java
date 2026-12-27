@@ -78,6 +78,18 @@ class PostSourceScannerTest {
 	}
 
 	@Test
+	void generatedDirectoryNamesAtThePostDepthRemainValidSlugs() throws IOException {
+		createFile("cs/assets/index.md");
+		createFile("cs/assets/assets/index.md");
+		createFile("development/build/index.md");
+		createFile("algorithm/build/dist/index.md");
+		createFile("development/node_modules/library/index.md");
+
+		assertThat(scanner.scan(postsRoot)).extracting(PostSourceFile::sourcePath)
+				.containsExactly("algorithm/build/dist/index.md", "cs/assets/index.md", "development/build/index.md");
+	}
+
+	@Test
 	void hiddenDirectoryIgnored() throws IOException {
 		createFile(".drafts/secret/index.md");
 		createFile("blog/my-post/index.md");

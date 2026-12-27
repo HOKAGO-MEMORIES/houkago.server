@@ -1,6 +1,5 @@
 package com.houkago.server.content.post.webhook;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -13,7 +12,8 @@ import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 public class PostGitHubWebhookVerifier {
 
@@ -100,7 +100,7 @@ public class PostGitHubWebhookVerifier {
 		try {
 			return objectMapper.readValue(rawBody, PostGitHubPushPayload.class);
 		}
-		catch (IOException exception) {
+		catch (JacksonException exception) {
 			throw new PostGitHubWebhookValidationException("GitHub webhook payload is not valid JSON", exception);
 		}
 	}

@@ -6,9 +6,9 @@ import java.util.Objects;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 @Component
 @Profile("!asset-sync")
@@ -26,7 +26,7 @@ public class PostTagsJsonCodec {
 	public String encode(List<String> tags) {
 		try {
 			return objectMapper.writeValueAsString(tags == null ? List.of() : tags);
-		} catch (JsonProcessingException exception) {
+		} catch (JacksonException exception) {
 			throw new IllegalStateException("Failed to serialize post tags JSON", exception);
 		}
 	}
@@ -39,7 +39,7 @@ public class PostTagsJsonCodec {
 		try {
 			List<String> tags = objectMapper.readValue(tagsJson, TAG_LIST_TYPE);
 			return tags == null ? List.of() : List.copyOf(tags);
-		} catch (JsonProcessingException exception) {
+		} catch (JacksonException exception) {
 			throw new IllegalStateException("Failed to parse post tags JSON", exception);
 		}
 	}
